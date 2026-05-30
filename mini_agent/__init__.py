@@ -2,6 +2,7 @@
 
 from .agent import Agent
 from .llm import LLMClient
+from .runtime_events import RuntimeEvent, RuntimeEventKind, new_runtime_event
 from .schema import FunctionCall, LLMProvider, LLMResponse, Message, ToolCall
 
 __version__ = "0.1.0"
@@ -14,4 +15,7 @@ __all__ = [
     "LLMResponse",
     "ToolCall",
     "FunctionCall",
+    "RuntimeEvent",
+    "RuntimeEventKind",
+    "new_runtime_event",
 ]
