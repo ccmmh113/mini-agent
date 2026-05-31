@@ -670,6 +670,7 @@ class Agent:
                             "tool_call_id": tool_call_id,
                             "tool_name": function_name,
                             "success": True,
+                            "content": result.content,
                         },
                     )
                 else:

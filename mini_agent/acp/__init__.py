@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -38,6 +38,7 @@ from mini_agent.config import Config
 from mini_agent.llm import LLMClient
 from mini_agent.prompt_builder import SystemPromptBuilder
 from mini_agent.retry import RetryConfig as RetryConfigBase
+from mini_agent.runtime_events import RuntimeEvent, RuntimeEventKind
 from mini_agent.schema import Message
 
 logger = logging.getLogger(__name__)
@@ -67,6 +68,17 @@ except Exception:  # pragma: no cover - defensive
 class SessionState:
     agent: Agent
     cancelled: bool = False
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+class NoOpRenderer:
+    """Suppress console rendering when Agent runs behind ACP stdio."""
+
+    def __getattr__(self, name: str):
+        def _noop(*args, **kwargs):
+            return None
+
+        return _noop
 
 
 class MiniMaxACPAgent:
@@ -118,6 +130,7 @@ class MiniMaxACPAgent:
             show_thinking=self._config.llm.show_thinking,
             log_thinking=self._config.llm.log_thinking,
         )
+        self._suppress_agent_console(agent)
         self._sessions[session_id] = SessionState(agent=agent)
         return NewSessionResponse(sessionId=session_id)
 
@@ -132,6 +145,7 @@ class MiniMaxACPAgent:
                 logger.error("Failed to auto-create session")
                 return PromptResponse(stopReason="refusal")
         state.cancelled = False
+        state.cancel_event.clear()
         user_text = "\n".join(block.get("text", "") if isinstance(block, dict) else getattr(block, "text", "") for block in params.prompt)
         state.agent.messages.append(Message(role="user", content=user_text))
         stop_reason = await self._run_turn(state, params.sessionId)
@@ -141,47 +155,85 @@ class MiniMaxACPAgent:
         state = self._sessions.get(params.sessionId)
         if state:
             state.cancelled = True
+            state.cancel_event.set()
 
     async def _run_turn(self, state: SessionState, session_id: str) -> str:
-        agent = state.agent
-        for _ in range(agent.max_steps):
-            if state.cancelled:
-                return "cancelled"
-            tool_schemas = [tool.to_schema() for tool in agent.tools.values()]
-            try:
-                response = await agent.llm.generate(messages=agent.messages, tools=tool_schemas)
-            except Exception as exc:
-                logger.exception("LLM error")
-                await self._send(session_id, update_agent_message(text_block(f"Error: {exc}")))
-                return "refusal"
-            if self._config.llm.show_thinking and response.thinking:
-                await self._send(session_id, update_agent_thought(text_block(response.thinking)))
-            if response.content:
-                await self._send(session_id, update_agent_message(text_block(response.content)))
-            thinking_for_history = response.thinking if self._config.llm.preserve_thinking else None
-            agent.messages.append(
-                Message(
-                    role="assistant",
-                    content=response.content,
-                    thinking=thinking_for_history,
-                    tool_calls=response.tool_calls,
-                )
+        stop_reason = "end_turn"
+        async for event in state.agent.run_stream(cancel_event=state.cancel_event):
+            update = self._runtime_event_to_acp_update(event)
+            if update is not None:
+                await self._send(session_id, update)
+            terminal = self._runtime_event_stop_reason(event)
+            if terminal is not None:
+                stop_reason = terminal
+        return stop_reason
+
+    def _runtime_event_to_acp_update(self, event: RuntimeEvent) -> Any | None:
+        if event.kind is RuntimeEventKind.ASSISTANT_MESSAGE:
+            text = event.payload.get("text") or ""
+            return update_agent_message(text_block(str(text))) if text else None
+
+        if event.kind is RuntimeEventKind.ASSISTANT_THOUGHT:
+            text = event.payload.get("text") or ""
+            return update_agent_thought(text_block(str(text))) if text else None
+
+        if event.kind is RuntimeEventKind.TOOL_CALL_STARTED:
+            tool_call_id = str(event.payload.get("tool_call_id", ""))
+            tool_name = str(event.payload.get("tool_name", "tool"))
+            arguments = event.payload.get("arguments", {})
+            return start_tool_call(
+                tool_call_id,
+                self._tool_label(tool_name, arguments),
+                kind="execute",
+                raw_input=arguments,
             )
-            if not response.tool_calls:
-                return "end_turn"
-            for call in response.tool_calls:
-                name, args = call.function.name, call.function.arguments
-                # Show tool name with key arguments for better visibility
-                args_preview = ", ".join(f"{k}={repr(v)[:50]}" for k, v in list(args.items())[:2]) if isinstance(args, dict) else ""
-                label = f"🔧 {name}({args_preview})" if args_preview else f"🔧 {name}()"
-                await self._send(session_id, start_tool_call(call.id, label, kind="execute", raw_input=args))
-                result = await agent.tool_runtime.execute(name, args)
-                status = "completed" if result.success else "failed"
-                prefix = "[OK]" if result.success else "[ERROR]"
-                text = f"{prefix} {result.content if result.success else result.error or 'Tool execution failed'}"
-                await self._send(session_id, update_tool_call(call.id, status=status, content=[tool_content(text_block(text))], raw_output=text))
-                agent.messages.append(Message(role="tool", content=text, tool_call_id=call.id, name=name))
-        return "max_turn_requests"
+
+        if event.kind in {
+            RuntimeEventKind.TOOL_CALL_COMPLETED,
+            RuntimeEventKind.TOOL_CALL_FAILED,
+            RuntimeEventKind.TOOL_CALL_BLOCKED,
+        }:
+            tool_call_id = str(event.payload.get("tool_call_id", ""))
+            success = bool(event.payload.get("success"))
+            status = "completed" if success else "failed"
+            text = self._tool_result_text(event)
+            return update_tool_call(
+                tool_call_id,
+                status=status,
+                content=[tool_content(text_block(text))],
+                raw_output=text,
+            )
+
+        return None
+
+    def _runtime_event_stop_reason(self, event: RuntimeEvent) -> str | None:
+        if event.kind is RuntimeEventKind.RUN_COMPLETED:
+            return "end_turn"
+        if event.kind is RuntimeEventKind.RUN_CANCELLED:
+            return "cancelled"
+        if event.kind is RuntimeEventKind.RUN_FAILED:
+            return "refusal"
+        if event.kind is RuntimeEventKind.RUN_MAX_STEPS:
+            return "max_turn_requests"
+        return None
+
+    def _tool_label(self, name: str, arguments: Any) -> str:
+        args_preview = ""
+        if isinstance(arguments, dict):
+            args_preview = ", ".join(f"{key}={repr(value)[:50]}" for key, value in list(arguments.items())[:2])
+        return f"🔧 {name}({args_preview})" if args_preview else f"🔧 {name}()"
+
+    def _tool_result_text(self, event: RuntimeEvent) -> str:
+        if event.payload.get("success"):
+            text = event.payload.get("content") or event.payload.get("result") or ""
+            return f"[OK] {text}"
+        return f"[ERROR] {event.payload.get('error') or 'Tool execution failed'}"
+
+    def _suppress_agent_console(self, agent: Agent) -> None:
+        renderer = NoOpRenderer()
+        agent.renderer = renderer
+        agent.message_summarizer.renderer = renderer
+        agent.compression_pipeline.renderer = renderer
 
     async def _send(self, session_id: str, update: Any) -> None:
         await self._conn.sessionUpdate(session_notification(session_id, update))

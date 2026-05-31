@@ -214,6 +214,7 @@ async def test_agent_run_stream_emits_tool_events(tmp_path):
         "tool_call_id": "call_1",
         "tool_name": "dummy_tool",
         "success": True,
+        "content": "processed sample",
     }
     assert events[-1].kind is RuntimeEventKind.RUN_COMPLETED
     assert events[-1].payload["final_output"] == "done"
