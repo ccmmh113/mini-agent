@@ -23,6 +23,17 @@ def _safe_print(text: str = "") -> None:
         print(safe_text)
 
 
+def _shorten_value(value: Any, limit: int = 200) -> str:
+    text = str(value)
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"... [truncated, {len(text)} chars]"
+
+
+def _simple_arguments(arguments: dict[str, Any]) -> bool:
+    return all(not isinstance(value, (dict, list, tuple, set)) for value in arguments.values())
+
+
 class Colors:
     """Terminal color definitions."""
 
@@ -58,13 +69,19 @@ class AgentConsoleRenderer:
 
     def summary_triggered(self, estimated_tokens: int, api_total_tokens: int, token_limit: int) -> None:
         _safe_print(
-            f"\n{Colors.BRIGHT_YELLOW}📊 Token usage - Local estimate: {estimated_tokens}, "
-            f"API reported: {api_total_tokens}, Limit: {token_limit}{Colors.RESET}"
+            f"\n{Colors.BRIGHT_YELLOW}Context check:{Colors.RESET} "
+            f"{Colors.DIM}next request estimate={estimated_tokens:,}, "
+            f"last API total={api_total_tokens:,}, limit={token_limit:,}{Colors.RESET}"
         )
-        _safe_print(f"{Colors.BRIGHT_YELLOW}🔄 L5 Auto-Compact: summarizing full historical context...{Colors.RESET}")
+        _safe_print(
+            f"{Colors.BRIGHT_YELLOW}Compression needed: next request estimate exceeds limit{Colors.RESET}"
+        )
 
     def summary_insufficient_messages(self) -> None:
-        _safe_print(f"{Colors.BRIGHT_YELLOW}⚠️  L5 Auto-Compact skipped: no compressible historical context{Colors.RESET}")
+        _safe_print(
+            f"{Colors.BRIGHT_YELLOW}Compression skipped:{Colors.RESET} "
+            "no older history can be summarized; current tool chain is preserved"
+        )
 
     def summary_round_success(self, round_num: int) -> None:
         _safe_print(f"{Colors.BRIGHT_GREEN}✓ Summary for round {round_num} generated successfully{Colors.RESET}")
@@ -138,24 +155,38 @@ class AgentConsoleRenderer:
         _safe_print(f"\n{Colors.BRIGHT_YELLOW}⚠️  {message}{Colors.RESET}")
 
     def tool_call(self, function_name: str, arguments: dict[str, Any]) -> None:
-        _safe_print(f"\n{Colors.BRIGHT_YELLOW}🔧 Tool Call:{Colors.RESET} {Colors.BOLD}{Colors.CYAN}{function_name}{Colors.RESET}")
-        _safe_print(f"{Colors.DIM}   Arguments:{Colors.RESET}")
+        _safe_print(f"\n{Colors.BRIGHT_YELLOW}Tool:{Colors.RESET} {Colors.BOLD}{Colors.CYAN}{function_name}{Colors.RESET}")
+
+        if _simple_arguments(arguments):
+            for key, value in arguments.items():
+                _safe_print(f"  {Colors.DIM}{key}: {_shorten_value(value)}{Colors.RESET}")
+            return
 
         truncated_args: dict[str, Any] = {}
         for key, value in arguments.items():
-            value_str = str(value)
-            truncated_args[key] = value_str[:200] + "..." if len(value_str) > 200 else value
+            if isinstance(value, (dict, list, tuple, set)):
+                truncated_args[key] = value
+            else:
+                truncated_args[key] = _shorten_value(value)
 
+        _safe_print(f"{Colors.DIM}  arguments:{Colors.RESET}")
         args_json = json.dumps(truncated_args, indent=2, ensure_ascii=False)
         for line in args_json.split("\n"):
-            _safe_print(f"   {Colors.DIM}{line}{Colors.RESET}")
+            _safe_print(f"  {Colors.DIM}{line}{Colors.RESET}")
 
     def tool_result(self, result: ToolResult) -> None:
         if result.success:
             result_text = result.content
-            if len(result_text) > 300:
+            original_length = len(result_text)
+            if original_length > 300:
                 result_text = result_text[:300] + f"{Colors.DIM}...{Colors.RESET}"
-            _safe_print(f"{Colors.BRIGHT_GREEN}✓ Result:{Colors.RESET} {result_text}")
+                _safe_print(
+                    f"{Colors.BRIGHT_GREEN}Result:{Colors.RESET} "
+                    f"ok, showing first 300 of {original_length:,} chars"
+                )
+                _safe_print(result_text)
+                return
+            _safe_print(f"{Colors.BRIGHT_GREEN}Result:{Colors.RESET} {result_text}")
         else:
             _safe_print(f"{Colors.BRIGHT_RED}✗ Error:{Colors.RESET} {Colors.RED}{result.error}{Colors.RESET}")
 
