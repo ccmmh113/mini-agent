@@ -5,6 +5,7 @@ description: >
   Module-level suite for checkpoint persistence. These cases verify that
   checkpoint files are produced and contain restorable completed-state context.
 metadata:
+  eval_layer: runtime
   module: checkpoint
 tasks:
   - task_id: checkpoint_records_completed_run

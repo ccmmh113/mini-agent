@@ -7,12 +7,13 @@ from .events import (
     TraceEvent,
     TraceEventKind,
 )
-from .recorder import NullTraceRecorder, StoreTraceRecorder, TraceRecorder
+from .recorder import MetadataTraceRecorder, NullTraceRecorder, StoreTraceRecorder, TraceRecorder
 from .sqlite_store import SQLiteTraceStore
 from .store import TraceStore
 
 __all__ = [
     "LLMCallRecord",
+    "MetadataTraceRecorder",
     "NullTraceRecorder",
     "RunRecord",
     "RunStatus",

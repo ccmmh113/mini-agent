@@ -6,6 +6,7 @@ import sqlite3
 
 from mini_agent.cli import handle_eval_command, parse_args
 from mini_agent.evals import EvalCandidate, EvalResult, EvalRunReport, EvalSQLiteStore, EvalScore, EvalSuite, EvalTask
+from mini_agent.observability import RunRecord, RunStatus, SQLiteTraceStore, TraceEvent, TraceEventKind
 
 
 def test_parse_eval_run_command():
@@ -22,6 +23,16 @@ def test_parse_eval_report_command():
     assert args.command == "eval"
     assert args.eval_command == "report"
     assert args.db == "out/evals.sqlite3"
+
+
+def test_parse_eval_export_trace_command():
+    args = parse_args(["eval", "export-trace", "--db", "traces.sqlite3", "--output", "suite.yaml", "--run-id", "run-1"])
+
+    assert args.command == "eval"
+    assert args.eval_command == "export-trace"
+    assert args.db == "traces.sqlite3"
+    assert args.output == "suite.yaml"
+    assert args.run_id == ["run-1"]
 
 
 def test_parse_eval_run_real_candidate_command():
@@ -41,7 +52,7 @@ def test_parse_eval_run_real_candidate_command():
             "--output-root",
             "outputs/evals",
             "--suite",
-            "eval_suites/smoke.yaml",
+            "eval_suites/capability/comprehensive_agent_suite.yaml",
             "--memory-baseline",
         ]
     )
@@ -55,7 +66,7 @@ def test_parse_eval_run_real_candidate_command():
         "claude=configs/claude.yaml",
     ]
     assert args.output_root == "outputs/evals"
-    assert args.suite == "eval_suites/smoke.yaml"
+    assert args.suite == "eval_suites/capability/comprehensive_agent_suite.yaml"
     assert args.memory_baseline is True
 
 
@@ -185,3 +196,33 @@ def test_eval_report_handler_prints_latest_markdown(tmp_path, capsys):
     output = capsys.readouterr().out
     assert "# Evaluation Report: Mini Agent Harness" in output
     assert "**Eval Run:** `mini-agent-harness-deterministic`" in output
+
+
+def test_eval_export_trace_handler_writes_suite(tmp_path, capsys):
+    db_path = tmp_path / "traces.sqlite3"
+    store = SQLiteTraceStore(db_path)
+    store.save_run(
+        RunRecord(
+            run_id="run-cli",
+            workspace_dir=str(tmp_path),
+            started_at="2026-06-01T00:00:00Z",
+            status=RunStatus.COMPLETED,
+            metadata={"goal": "cli trace prompt"},
+        )
+    )
+    store.save_event(
+        TraceEvent(
+            event_id="event-cli",
+            run_id="run-cli",
+            kind=TraceEventKind.RUN_COMPLETED,
+            created_at="2026-06-01T00:00:01Z",
+            payload={"final_output": "cli trace output"},
+        )
+    )
+    output_path = tmp_path / "suite.yaml"
+    args = parse_args(["eval", "export-trace", "--db", str(db_path), "--output", str(output_path)])
+
+    assert handle_eval_command(args) == 0
+
+    assert "tasks" in capsys.readouterr().out
+    assert "cli trace prompt" in output_path.read_text(encoding="utf-8")

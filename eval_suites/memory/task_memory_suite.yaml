@@ -4,6 +4,7 @@ version: v1
 description: >
   Module-level suite for structured task memory and episode recording.
 metadata:
+  eval_layer: memory
   module: task_memory
 tasks:
   - task_id: task_memory_records_file_artifact

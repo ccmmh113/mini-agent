@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 
+from .failure_classification import classify_failure
 from .scorers import score_task_result
 from .spec import EvalCandidate, EvalExecution, EvalResult, EvalRunReport, EvalScore, EvalSuite, EvalTask
 
@@ -37,6 +38,14 @@ async def _run_one(
         execution = await candidate_runner(candidate, task)
     except Exception as exc:
         failure_reason = f"{type(exc).__name__}: {exc}"
+        metadata = {
+            "failure_category": classify_failure(
+                status="failed",
+                failure_reason=failure_reason,
+                score=None,
+                metadata={},
+            )
+        }
         return EvalResult(
             eval_run_id=eval_run_id,
             suite_id=suite.suite_id,
@@ -53,9 +62,21 @@ async def _run_one(
             ),
             status="failed",
             failure_reason=failure_reason,
+            metadata=metadata,
         )
 
     score = score_task_result(task, execution)
+    metadata = dict(execution.metadata)
+    if not score.passed:
+        metadata.setdefault(
+            "failure_category",
+            classify_failure(
+                status=execution.status,
+                failure_reason="; ".join(score.failure_reasons) or None,
+                score=score,
+                metadata=metadata,
+            ),
+        )
     return EvalResult(
         eval_run_id=eval_run_id,
         suite_id=suite.suite_id,
@@ -74,5 +95,5 @@ async def _run_one(
         total_cost=execution.total_cost,
         currency=execution.currency,
         failure_reason="; ".join(score.failure_reasons) or None,
-        metadata=execution.metadata,
+        metadata=metadata,
     )

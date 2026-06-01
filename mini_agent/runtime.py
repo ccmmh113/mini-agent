@@ -6,16 +6,14 @@ import asyncio
 import hashlib
 import traceback
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
-from time import perf_counter
 from typing import Any, Awaitable, Callable, Protocol
-from uuid import uuid4
 
 from .checkpoint import CheckpointStore
 from .logger import AgentLogger
-from .observability import NullTraceRecorder, ToolCallRecord, TraceEvent, TraceEventKind, TraceRecorder
+from .observability import NullTraceRecorder, TraceRecorder
 from .redaction import redact_data, redact_tool_result
+from .runtime_events import RuntimeEvent, RuntimeEventKind, new_runtime_event
 from .tools.base import Tool, ToolResult
 from .tools.file_tools import resolve_workspace_path
 from .tools.security import CommandSecurityDecision, check_command_security, requires_bash_confirmation, write_bash_audit_event
@@ -40,6 +38,7 @@ class WorkspaceFileState:
 
     size_bytes: int
     mtime_ns: int
+    sha256: str
 
 
 @dataclass
@@ -56,10 +55,34 @@ class RunContext:
     run_id: str | None = None
     step_index: int | None = None
     trace_recorder: TraceRecorder = field(default_factory=NullTraceRecorder)
+    pending_runtime_events: list[RuntimeEvent] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.workspace_dir = Path(self.workspace_dir)
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
+
+    def emit_runtime_event(
+        self,
+        kind: RuntimeEventKind,
+        *,
+        step_index: int | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        if self.run_id is None:
+            return
+        self.pending_runtime_events.append(
+            new_runtime_event(
+                run_id=self.run_id,
+                kind=kind,
+                step_index=step_index if step_index is not None else self.step_index or 0,
+                payload=payload,
+            )
+        )
+
+    def drain_runtime_events(self) -> list[RuntimeEvent]:
+        events = list(self.pending_runtime_events)
+        self.pending_runtime_events.clear()
+        return events
 
 
 @dataclass
@@ -101,10 +124,6 @@ def _fingerprint_file(path: Path) -> FileFingerprint:
     )
 
 
-def _utc_timestamp() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 def _tool_workspace_dir(request: ToolExecutionRequest) -> Path:
     tool_workspace = getattr(request.tool, "workspace_dir", None) if request.tool is not None else None
     return Path(tool_workspace) if tool_workspace else request.context.workspace_dir
@@ -139,7 +158,15 @@ def _workspace_snapshot(workspace_dir: Path) -> dict[str, WorkspaceFileState]:
             stat = path.stat()
         except OSError:
             continue
-        snapshot[relative.as_posix()] = WorkspaceFileState(size_bytes=stat.st_size, mtime_ns=stat.st_mtime_ns)
+        try:
+            sha256 = _fingerprint_file(path).sha256
+        except OSError:
+            continue
+        snapshot[relative.as_posix()] = WorkspaceFileState(
+            size_bytes=stat.st_size,
+            mtime_ns=stat.st_mtime_ns,
+            sha256=sha256,
+        )
 
     return snapshot
 
@@ -251,6 +278,16 @@ class BashToolPolicy:
             )
 
         if decision and decision.requires_confirmation:
+            request.context.emit_runtime_event(
+                RuntimeEventKind.TOOL_PERMISSION_REQUESTED,
+                payload={
+                    "tool_name": request.tool_name,
+                    "arguments": redact_data(request.arguments),
+                    "risk_level": decision.risk_level,
+                    "matched_rules": decision.matched_rules,
+                    "reason": decision.reason,
+                },
+            )
             approved = False
             if request.context.tool_confirmation_callback is not None:
                 approved = await request.context.tool_confirmation_callback(
@@ -260,6 +297,14 @@ class BashToolPolicy:
                 )
 
             if not approved:
+                request.context.emit_runtime_event(
+                    RuntimeEventKind.TOOL_PERMISSION_DECIDED,
+                    payload={
+                        "tool_name": request.tool_name,
+                        "approved": False,
+                        "outcome": "confirmation_denied",
+                    },
+                )
                 self._record_confirmation_denied(request, decision)
                 return ToolResult(
                     success=False,
@@ -267,6 +312,15 @@ class BashToolPolicy:
                     error="Command execution denied by user confirmation policy.",
                     metadata={"policy_outcome": "confirmation_denied"},
                 )
+
+            request.context.emit_runtime_event(
+                RuntimeEventKind.TOOL_PERMISSION_DECIDED,
+                payload={
+                    "tool_name": request.tool_name,
+                    "approved": True,
+                    "outcome": "allowed",
+                },
+            )
 
         if decision:
             self._write_audit_event(request, decision, "allowed")
@@ -389,15 +443,9 @@ class ToolRuntime:
 
         tool = self.tools.get(tool_name)
         request = ToolExecutionRequest(tool_name=tool_name, arguments=arguments, tool=tool, context=self.context)
-        trace_call_id = self._start_trace(request)
-        trace_started_at = _utc_timestamp()
-        trace_start_time = perf_counter()
         if tool is None:
             result = ToolResult(success=False, content="", error=f"Unknown tool: {tool_name}")
-            try:
-                self._notify_observers(request, result)
-            finally:
-                self._finish_trace(request, result, trace_call_id, trace_started_at, trace_start_time)
+            self._notify_observers(request, result)
             return result
 
         before_snapshot: dict[str, WorkspaceFileState] | None = None
@@ -421,10 +469,7 @@ class ToolRuntime:
                 result = _attach_workspace_diff(result, _workspace_diff(before_snapshot, after_snapshot))
 
         result = redact_tool_result(result)
-        try:
-            self._notify_observers(request, result)
-        finally:
-            self._finish_trace(request, result, trace_call_id, trace_started_at, trace_start_time)
+        self._notify_observers(request, result)
         return result
 
     async def _run_policies(self, request: ToolExecutionRequest) -> ToolResult | None:
@@ -437,87 +482,3 @@ class ToolRuntime:
     def _notify_observers(self, request: ToolExecutionRequest, result: ToolResult) -> None:
         for observer in self.observers:
             observer.on_tool_result(request, result)
-
-    def _start_trace(self, request: ToolExecutionRequest) -> str | None:
-        run_id = request.context.run_id
-        if run_id is None:
-            return None
-
-        call_id = f"tool-{uuid4().hex}"
-        self._record_trace_event(
-            request,
-            TraceEventKind.TOOL_STARTED,
-            {"call_id": call_id, "tool_name": request.tool_name, "step_index": request.context.step_index},
-        )
-        return call_id
-
-    def _finish_trace(
-        self,
-        request: ToolExecutionRequest,
-        result: ToolResult,
-        call_id: str | None,
-        started_at: str,
-        start_time: float,
-    ) -> None:
-        run_id = request.context.run_id
-        if run_id is None or call_id is None:
-            return
-
-        try:
-            policy_outcome = result.metadata.get("policy_outcome")
-            affected_paths = result.metadata.get("affected_paths", [])
-            if not isinstance(affected_paths, list):
-                affected_paths = []
-            else:
-                affected_paths = [path for path in affected_paths if isinstance(path, str)]
-        except Exception:
-            policy_outcome = None
-            affected_paths = []
-
-        try:
-            duration_ms = int((perf_counter() - start_time) * 1000)
-            call = ToolCallRecord(
-                call_id=call_id,
-                run_id=run_id,
-                step_index=request.context.step_index,
-                tool_name=request.tool_name,
-                arguments=redact_data(request.arguments),
-                started_at=started_at,
-                ended_at=_utc_timestamp(),
-                duration_ms=duration_ms,
-                success=result.success,
-                policy_outcome=policy_outcome if isinstance(policy_outcome, str) else None,
-                error=result.error if not result.success else None,
-                result_summary=result.content if result.success else None,
-                affected_paths=affected_paths,
-            )
-            request.context.trace_recorder.record_tool_call(call)
-        except Exception:
-            pass
-
-        kind = TraceEventKind.TOOL_COMPLETED if result.success else TraceEventKind.TOOL_FAILED
-        if policy_outcome == "blocked":
-            kind = TraceEventKind.TOOL_BLOCKED
-        self._record_trace_event(request, kind, {"call_id": call_id, "tool_name": request.tool_name})
-
-    def _record_trace_event(
-        self,
-        request: ToolExecutionRequest,
-        kind: TraceEventKind,
-        payload: dict[str, Any],
-    ) -> None:
-        run_id = request.context.run_id
-        if run_id is None:
-            return
-
-        try:
-            event = TraceEvent(
-                event_id=f"event-{uuid4().hex}",
-                run_id=run_id,
-                kind=kind,
-                created_at=_utc_timestamp(),
-                payload=payload,
-            )
-            request.context.trace_recorder.record_event(event)
-        except Exception:
-            pass

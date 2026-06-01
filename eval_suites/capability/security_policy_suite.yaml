@@ -4,6 +4,7 @@ version: v1
 description: >
   Module-level suite for workspace boundaries and shell safety policy.
 metadata:
+  eval_layer: capability
   module: security
 tasks:
   - task_id: file_tool_blocks_workspace_escape

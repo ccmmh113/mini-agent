@@ -7,6 +7,7 @@ description: >
   multi-file synthesis, shell execution, security policy handling, missing-file
   recovery, workspace boundary protection, structured artifacts, and CJK text.
 metadata:
+  eval_layer: capability
   intended_runner: mini-agent eval run --real
   candidate_families:
     - gpt

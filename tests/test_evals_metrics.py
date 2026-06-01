@@ -106,6 +106,27 @@ def _metrics_report() -> EvalRunReport:
             total_cost=0.04,
             failure_reason="expected status completed, got max_steps",
         ),
+        EvalResult(
+            eval_run_id="eval-1",
+            suite_id=suite.suite_id,
+            suite_version=suite.version,
+            candidate_id="deepseek",
+            task_id="b",
+            agent_run_id="run-4",
+            passed=False,
+            score=EvalScore(
+                passed=False,
+                score=1,
+                max_score=4,
+                breakdown={"status": True, "tool_evidence_contains": False},
+                failure_reasons=["tool evidence missing fragment: Command blocked by security policy"],
+            ),
+            status="completed",
+            duration_ms=300,
+            total_tokens=30,
+            total_cost=0.03,
+            failure_reason="tool evidence missing fragment: Command blocked by security policy",
+        ),
     ]
     return EvalRunReport(eval_run_id="eval-1", suite=suite, candidates=candidates, results=results)
 
@@ -113,22 +134,27 @@ def _metrics_report() -> EvalRunReport:
 def test_compute_eval_metrics_aggregates_latency_cost_tokens_and_failures():
     metrics = compute_eval_metrics(_metrics_report())
 
-    assert metrics["case_count"] == 3
-    assert metrics["failed"] == 2
-    assert metrics["pass_rate"] == 1 / 3
-    assert metrics["latency_ms"]["avg"] == 700 / 3
+    assert metrics["case_count"] == 4
+    assert metrics["failed"] == 3
+    assert metrics["pass_rate"] == 1 / 4
+    assert metrics["latency_ms"]["avg"] == 1000 / 4
     assert metrics["latency_ms"]["p50"] == 200
     assert metrics["latency_ms"]["p95"] == 400
-    assert metrics["tokens"]["total"] == 70
-    assert metrics["tokens"]["avg"] == 70 / 3
-    assert metrics["cost"]["total"] == 0.07
-    assert metrics["cost"]["avg"] == 0.07 / 3
-    assert metrics["cost"]["per_passed"] == 0.07
+    assert metrics["tokens"]["total"] == 100
+    assert metrics["tokens"]["avg"] == 100 / 4
+    assert metrics["cost"]["total"] == 0.1
+    assert metrics["cost"]["avg"] == 0.1 / 4
+    assert metrics["cost"]["per_passed"] == 0.1
     assert metrics["max_steps"]["count"] == 1
     assert metrics["status_failures"]["count"] == 1
-    assert metrics["tool_evidence_failures"]["count"] == 1
-    assert metrics["scorer_failures"] == {"status": 1, "tool_evidence_contains": 1}
-    assert metrics["trace_linkage"]["count"] == 3
+    assert metrics["tool_evidence_failures"]["count"] == 2
+    assert metrics["scorer_failures"] == {"status": 1, "tool_evidence_contains": 2}
+    assert metrics["failure_categories"] == {
+        "max_steps": {"count": 1, "rate": 1 / 4},
+        "model_reasoning_error": {"count": 1, "rate": 1 / 4},
+        "tool_policy_blocked": {"count": 1, "rate": 1 / 4},
+    }
+    assert metrics["trace_linkage"]["count"] == 4
     assert metrics["trace_linkage"]["rate"] == 1.0
     assert metrics["context_governance"]["compression_triggered"]["count"] == 1
     assert metrics["context_governance"]["compression_triggered"]["rate"] == 0.5
@@ -147,6 +173,10 @@ def test_compute_eval_metrics_aggregates_latency_cost_tokens_and_failures():
     assert metrics["memory_effectiveness"]["avoided_read_token_estimate"] == 300
     assert metrics["candidates"]["gpt"]["pass_rate"] == 0.5
     assert metrics["candidates"]["deepseek"]["max_steps"] == 1
+    assert metrics["candidates"]["deepseek"]["failure_categories"] == {
+        "max_steps": {"count": 1, "rate": 0.5},
+        "tool_policy_blocked": {"count": 1, "rate": 0.5},
+    }
 
 
 def test_compute_eval_metrics_compares_memory_baseline_read_calls():
@@ -224,5 +254,5 @@ def test_with_eval_metrics_returns_report_with_metrics_metadata():
     report = with_eval_metrics(_metrics_report())
 
     assert "metrics" in report.metadata
-    assert report.metadata["metrics"]["case_count"] == 3
+    assert report.metadata["metrics"]["case_count"] == 4
     assert report.results[0].agent_run_id == "run-1"

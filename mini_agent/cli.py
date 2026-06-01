@@ -34,8 +34,16 @@ from mini_agent.agent import Agent
 from mini_agent.checkpoint import CheckpointStore
 from mini_agent.config import Config
 from mini_agent.memory.markdown_store import MarkdownMemoryStore
-from mini_agent.prompt_builder import SystemPromptBuilder
+from mini_agent.runtime_consumers import (
+    CheckpointRuntimeEventConsumer,
+    ConsoleRuntimeEventConsumer,
+    FinalOutputConsumer,
+    TraceRuntimeEventConsumer,
+    consume_runtime_events,
+    suppress_agent_renderers,
+)
 from mini_agent.schema import LLMProvider
+from mini_agent.session_factory import AgentSessionFactory
 from mini_agent.tool_registry import ToolRegistry
 from mini_agent.tools.base import Tool
 from mini_agent.tools.security import CommandSecurityDecision
@@ -567,7 +575,8 @@ Examples:
   mini-agent log agent_run_xxx.log        # Read a specific log file
   mini-agent eval run --db evals.sqlite3  # Run deterministic eval and persist results
   mini-agent eval run --real --candidate gpt=./configs/gpt.yaml --db evals.sqlite3
-  mini-agent eval run --real --suite eval_suites/smoke.yaml --candidate gpt=./configs/gpt.yaml
+  mini-agent eval run --real --suite eval_suites/capability/comprehensive_agent_suite.yaml --candidate gpt=./configs/gpt.yaml
+  mini-agent eval export-trace --db .mini_agent/traces.sqlite3 --output eval_suites/regression/from_trace.yaml
   mini-agent eval report --db evals.sqlite3
         """,
     )
@@ -652,6 +661,26 @@ Examples:
         help="SQLite database path containing evaluation records",
     )
 
+    eval_export_trace_parser = eval_subparsers.add_parser("export-trace", help="Export trace runs to a YAML eval suite")
+    eval_export_trace_parser.add_argument(
+        "--db",
+        type=str,
+        default=".mini_agent/traces.sqlite3",
+        help="SQLite trace database path",
+    )
+    eval_export_trace_parser.add_argument(
+        "--output",
+        type=str,
+        required=True,
+        help="YAML suite output path",
+    )
+    eval_export_trace_parser.add_argument(
+        "--run-id",
+        action="append",
+        default=[],
+        help="Trace run id to export. Repeat to export selected runs.",
+    )
+
     return parser.parse_args(argv)
 
 
@@ -733,6 +762,34 @@ def handle_eval_command(args: argparse.Namespace) -> int:
             )
             return 0
         print(format_eval_report(report))
+        return 0
+
+    if args.eval_command == "export-trace":
+        from mini_agent.evals import export_trace_eval_suite
+
+        output_path = Path(args.output).expanduser().absolute()
+        try:
+            exported = export_trace_eval_suite(
+                db_path=db_path,
+                output_path=output_path,
+                run_ids=args.run_id or None,
+            )
+        except ValueError as exc:
+            print_panel(
+                "Eval Trace Export",
+                [f"{label('database')} {db_path}", f"{label('status')} {exc}"],
+                accent=Colors.BRIGHT_RED,
+            )
+            return 1
+        print_panel(
+            "Eval Trace Export",
+            [
+                f"{label('database')} {db_path}",
+                f"{label('output')} {output_path}",
+                f"{label('tasks')} {exported}",
+            ],
+            accent=Colors.BRIGHT_GREEN,
+        )
         return 0
 
     print_panel("Eval", [f"{label('unknown')} {args.eval_command}"], accent=Colors.BRIGHT_RED)
@@ -916,9 +973,6 @@ async def run_agent(workspace_dir: Path, task: str = None):
     # 3. Initialize base tools (independent of workspace)
     tools, skill_loader = await initialize_base_tools(config)
 
-    # 4. Add workspace-dependent tools
-    add_workspace_tools(tools, config, workspace_dir, llm_client)
-
     # 4.5 Create task memory hook for automatic recording (independent of model tool calls)
     task_memory_hook = None
     task_memory_resume_accepted = False
@@ -990,39 +1044,28 @@ async def run_agent(workspace_dir: Path, task: str = None):
         system_prompt = core_system_prompt
         print(f"{Colors.YELLOW}⚠ System prompt not found, using default{Colors.RESET}")
 
-    # 6. Build layered system prompt
-    system_prompt = SystemPromptBuilder(
-        core_prompt=system_prompt,
-        workspace_dir=workspace_dir,
-        skill_loader=skill_loader,
-    ).build()
     if skill_loader and getattr(skill_loader, "loaded_skills", None):
         print(f"{Colors.GREEN}✓ Added {len(skill_loader.loaded_skills)} skills metadata to system prompt{Colors.RESET}")
     if MarkdownMemoryStore(workspace_dir / ".memory").load():
         print(f"{Colors.GREEN}✓ Added long-term memory layer to system prompt{Colors.RESET}")
 
     # 7. Create Agent
-    agent = Agent(
+    runtime_session = AgentSessionFactory(
+        config=config,
         llm_client=llm_client,
-        system_prompt=system_prompt,
-        tools=tools,
-        max_steps=config.agent.max_steps,
-        workspace_dir=str(workspace_dir),
-        token_limit=config.agent.token_limit,
+        base_tools=tools,
         core_system_prompt=core_system_prompt,
         skill_loader=skill_loader,
-        request_context_limit=config.agent.request_context_limit,
-        context_layer_budgets=config.agent.context_layer_budgets.to_prompt_layer_budgets(),
+        tool_status_callback=notify_tool_status,
+    ).create(
+        workspace_dir=workspace_dir,
         tool_confirmation_callback=(
             confirm_bash_tool_call if config.tools.enable_bash_confirmation and not task else None
         ),
         task_memory_hook=task_memory_hook,
         checkpoint_store=checkpoint_store,
-        token_pricing=config.llm.token_pricing,
-        preserve_thinking=config.llm.preserve_thinking,
-        show_thinking=config.llm.show_thinking,
-        log_thinking=config.llm.log_thinking,
     )
+    agent = runtime_session.agent
 
     if not task:
         checkpoint_summary = checkpoint_store.get_resume_summary()
@@ -1044,7 +1087,7 @@ async def run_agent(workspace_dir: Path, task: str = None):
         print_panel("任务执行", [f"{label('模式')} 非交互", f"{label('状态')} Agent 开始执行"], accent=Colors.BRIGHT_BLUE)
         agent.add_user_message(task)
         try:
-            await agent.run()
+            await consume_agent_stream(agent)
         except Exception as e:
             print_panel("执行错误", [f"{label('错误')} {e}"], accent=Colors.BRIGHT_RED)
         finally:
@@ -1292,7 +1335,7 @@ async def run_agent(workspace_dir: Path, task: str = None):
 
             # Run agent with periodic cancellation check
             try:
-                agent_task = asyncio.create_task(agent.run())
+                agent_task = asyncio.create_task(consume_agent_stream(agent))
 
                 # Poll for cancellation while agent runs
                 while not agent_task.done():
@@ -1330,6 +1373,24 @@ async def run_agent(workspace_dir: Path, task: str = None):
 
     # 11. Cleanup MCP connections
     await _quiet_cleanup()
+
+
+async def consume_agent_stream(agent: Agent) -> str:
+    """Run an Agent through the shared runtime event consumer path."""
+
+    renderer = agent.renderer
+    suppress_agent_renderers(agent)
+    consumer = FinalOutputConsumer()
+    await consume_runtime_events(
+        agent.run_stream(),
+        [
+            TraceRuntimeEventConsumer(agent.trace_recorder),
+            CheckpointRuntimeEventConsumer(agent.checkpoint_store),
+            consumer,
+            ConsoleRuntimeEventConsumer(renderer),
+        ],
+    )
+    return consumer.final_output
 
 
 def main():

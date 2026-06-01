@@ -91,18 +91,26 @@ tasks:
 
 
 def test_repo_eval_suites_load_successfully():
-    suite_paths = sorted(Path("eval_suites").glob("*.yaml"))
+    suite_paths = sorted(Path("eval_suites").rglob("*.yaml"))
 
     assert suite_paths
+    assert all(suite_path.parent.name in {"contract", "capability", "runtime", "memory", "regression"} for suite_path in suite_paths)
     for suite_path in suite_paths:
         suite = load_eval_suite_yaml(suite_path)
         assert suite.suite_id
         assert suite.version
         assert suite.tasks
+        assert suite.metadata.get("eval_layer") in {
+            "contract",
+            "capability",
+            "runtime",
+            "memory",
+            "regression",
+        }
 
 
 def test_context_governance_multi_step_state_task_scores_file_artifacts_over_final_reply():
-    suite = load_eval_suite_yaml(Path("eval_suites/context_governance_suite.yaml"))
+    suite = load_eval_suite_yaml(Path("eval_suites/runtime/context_governance_suite.yaml"))
     task = next(task for task in suite.tasks if task.task_id == "multi_step_state_integrity_under_pressure")
 
     assert task.expected_output_contains == ["STATE_OK"]
@@ -113,7 +121,7 @@ def test_context_governance_multi_step_state_task_scores_file_artifacts_over_fin
 
 
 def test_task_memory_suite_includes_memory_effectiveness_cases():
-    suite = load_eval_suite_yaml(Path("eval_suites/task_memory_suite.yaml"))
+    suite = load_eval_suite_yaml(Path("eval_suites/memory/task_memory_suite.yaml"))
     task_ids = {task.task_id for task in suite.tasks}
 
     assert {

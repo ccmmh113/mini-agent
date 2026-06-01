@@ -16,10 +16,13 @@ from acp import (
     CancelNotification,
     InitializeRequest,
     InitializeResponse,
+    LoadSessionRequest,
+    LoadSessionResponse,
     NewSessionRequest,
     NewSessionResponse,
     PromptRequest,
     PromptResponse,
+    RequestPermissionRequest,
     session_notification,
     start_tool_call,
     stdio_streams,
@@ -30,16 +33,24 @@ from acp import (
     update_tool_call,
 )
 from pydantic import field_validator
-from acp.schema import AgentCapabilities, Implementation, McpCapabilities
+from acp.schema import AgentCapabilities, Implementation, McpCapabilities, PermissionOption, ToolCall as ACPToolCall
 
 from mini_agent.agent import Agent
-from mini_agent.cli import add_workspace_tools, initialize_base_tools
 from mini_agent.config import Config
 from mini_agent.llm import LLMClient
-from mini_agent.prompt_builder import SystemPromptBuilder
+from mini_agent.observability import MetadataTraceRecorder, SQLiteTraceStore, StoreTraceRecorder
 from mini_agent.retry import RetryConfig as RetryConfigBase
+from mini_agent.runtime_consumers import (
+    CheckpointRuntimeEventConsumer,
+    RuntimeEventConsumer,
+    TraceRuntimeEventConsumer,
+    consume_runtime_events,
+)
 from mini_agent.runtime_events import RuntimeEvent, RuntimeEventKind
 from mini_agent.schema import Message
+from mini_agent.session_factory import AgentSessionFactory
+from mini_agent.tool_registry import ToolRegistry
+from mini_agent.tools.security import CommandSecurityDecision
 
 logger = logging.getLogger(__name__)
 
@@ -96,43 +107,61 @@ class MiniMaxACPAgent:
         self._conn = conn
         self._config = config
         self._llm = llm
-        self._base_tools = base_tools
-        self._system_prompt = system_prompt
-        self._skill_loader = skill_loader
+        self._session_factory = AgentSessionFactory(
+            config=config,
+            llm_client=llm,
+            base_tools=base_tools,
+            core_system_prompt=system_prompt,
+            skill_loader=skill_loader,
+        )
         self._sessions: dict[str, SessionState] = {}
 
     async def initialize(self, params: InitializeRequest) -> InitializeResponse:  # noqa: ARG002
         return InitializeResponse(
             protocolVersion=PROTOCOL_VERSION,
-            agentCapabilities=AgentCapabilities(loadSession=False),
+            agentCapabilities=AgentCapabilities(loadSession=True),
             agentInfo=Implementation(name="mini-agent", title="Mini-Agent", version="0.1.0"),
         )
 
     async def newSession(self, params: NewSessionRequest) -> NewSessionResponse:
         session_id = f"sess-{len(self._sessions)}-{uuid4().hex[:8]}"
-        workspace = Path(params.cwd or self._config.agent.workspace_dir).expanduser()
-        if not workspace.is_absolute():
-            workspace = workspace.resolve()
-        tools = list(self._base_tools)
-        add_workspace_tools(tools, self._config, workspace, self._llm)
-        system_prompt = SystemPromptBuilder(
-            core_prompt=self._system_prompt,
-            workspace_dir=workspace,
-            skill_loader=getattr(self, "_skill_loader", None),
-        ).build()
-        agent = Agent(
-            llm_client=self._llm,
-            system_prompt=system_prompt,
-            tools=tools,
-            max_steps=self._config.agent.max_steps,
-            workspace_dir=str(workspace),
-            preserve_thinking=self._config.llm.preserve_thinking,
-            show_thinking=self._config.llm.show_thinking,
-            log_thinking=self._config.llm.log_thinking,
-        )
-        self._suppress_agent_console(agent)
+        agent = self._create_agent_for_session(session_id, params.cwd)
         self._sessions[session_id] = SessionState(agent=agent)
         return NewSessionResponse(sessionId=session_id)
+
+    async def loadSession(self, params: LoadSessionRequest) -> LoadSessionResponse:
+        agent = self._create_agent_for_session(params.sessionId, params.cwd)
+        issues = agent.checkpoint_store.validate_for_workspace(agent.workspace_dir)
+        if issues:
+            raise ValueError("; ".join(issues))
+        agent.restore_messages(agent.checkpoint_store.load_latest_messages())
+        self._sessions[params.sessionId] = SessionState(agent=agent)
+        return LoadSessionResponse()
+
+    def _create_agent_for_session(self, session_id: str, cwd: str | None) -> Agent:
+        workspace = Path(cwd or self._config.agent.workspace_dir).expanduser()
+        if not workspace.is_absolute():
+            workspace = workspace.resolve()
+        trace_recorder = MetadataTraceRecorder(
+            StoreTraceRecorder(SQLiteTraceStore(workspace / ".mini_agent" / "traces.sqlite3")),
+            {
+                "source": "acp",
+                "client": "jetbrains-acp",
+                "acp_session_id": session_id,
+            },
+        )
+        session = self._session_factory.create(
+            workspace_dir=workspace,
+            tool_confirmation_callback=(
+                (lambda tool_name, arguments, decision: self._confirm_tool_call(session_id, tool_name, arguments, decision))
+                if self._config.tools.enable_bash_confirmation
+                else None
+            ),
+            trace_recorder=trace_recorder,
+        )
+        agent = session.agent
+        self._suppress_agent_console(agent)
+        return agent
 
     async def prompt(self, params: PromptRequest) -> PromptResponse:
         state = self._sessions.get(params.sessionId)
@@ -158,15 +187,16 @@ class MiniMaxACPAgent:
             state.cancel_event.set()
 
     async def _run_turn(self, state: SessionState, session_id: str) -> str:
-        stop_reason = "end_turn"
-        async for event in state.agent.run_stream(cancel_event=state.cancel_event):
-            update = self._runtime_event_to_acp_update(event)
-            if update is not None:
-                await self._send(session_id, update)
-            terminal = self._runtime_event_stop_reason(event)
-            if terminal is not None:
-                stop_reason = terminal
-        return stop_reason
+        consumer = ACPRuntimeEventConsumer(self, session_id)
+        await consume_runtime_events(
+            state.agent.run_stream(cancel_event=state.cancel_event),
+            [
+                TraceRuntimeEventConsumer(state.agent.trace_recorder),
+                CheckpointRuntimeEventConsumer(state.agent.checkpoint_store),
+                consumer,
+            ],
+        )
+        return consumer.stop_reason
 
     def _runtime_event_to_acp_update(self, event: RuntimeEvent) -> Any | None:
         if event.kind is RuntimeEventKind.ASSISTANT_MESSAGE:
@@ -238,12 +268,69 @@ class MiniMaxACPAgent:
     async def _send(self, session_id: str, update: Any) -> None:
         await self._conn.sessionUpdate(session_notification(session_id, update))
 
+    async def _confirm_tool_call(
+        self,
+        session_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        decision: CommandSecurityDecision,
+    ) -> bool:
+        request_permission = getattr(self._conn, "requestPermission", None)
+        if request_permission is None:
+            return False
+
+        command = str(arguments.get("command", ""))
+        run_in_background = bool(arguments.get("run_in_background", False))
+        response = await request_permission(
+            RequestPermissionRequest(
+                sessionId=session_id,
+                toolCall=ACPToolCall(
+                    toolCallId=tool_name,
+                    title=self._tool_label(tool_name, arguments),
+                    kind="execute",
+                    rawInput={
+                        "command": command,
+                        "run_in_background": run_in_background,
+                        "risk_level": decision.risk_level,
+                        "matched_rules": decision.matched_rules,
+                        "reason": decision.reason,
+                    },
+                    status="pending",
+                ),
+                options=[
+                    PermissionOption(kind="allow_once", name="Allow once", optionId="allow_once"),
+                    PermissionOption(kind="reject_once", name="Reject once", optionId="reject_once"),
+                ],
+            )
+        )
+        outcome = getattr(response, "outcome", None)
+        option_id = getattr(outcome, "optionId", None)
+        return option_id in {"allow_once", "allow_always"}
+
+
+class ACPRuntimeEventConsumer(RuntimeEventConsumer):
+    """Translate runtime events into ACP session updates."""
+
+    def __init__(self, adapter: MiniMaxACPAgent, session_id: str) -> None:
+        self._adapter = adapter
+        self._session_id = session_id
+        self.stop_reason = "end_turn"
+
+    async def handle(self, event: RuntimeEvent) -> None:
+        update = self._adapter._runtime_event_to_acp_update(event)
+        if update is not None:
+            await self._adapter._send(self._session_id, update)
+        terminal = self._adapter._runtime_event_stop_reason(event)
+        if terminal is not None:
+            self.stop_reason = terminal
+
 
 async def run_acp_server(config: Config | None = None) -> None:
     """Run Mini-Agent as an ACP-compatible stdio server."""
     config = config or Config.load()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-    base_tools, skill_loader = await initialize_base_tools(config)
+    result = await ToolRegistry(config).build_base_tools()
+    base_tools, skill_loader = result.tools, result.skill_loader
     prompt_path = Config.find_config_file(config.agent.system_prompt_path)
     if prompt_path and prompt_path.exists():
         system_prompt = prompt_path.read_text(encoding="utf-8")

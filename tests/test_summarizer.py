@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from mini_agent.llm import LLMClient
+from mini_agent.runtime_events import RuntimeEventKind
 from mini_agent.schema import FunctionCall, LLMResponse, Message, ToolCall
 from mini_agent.summarizer import CONTEXT_SNIP_MESSAGE_NAME, HARNESS_SUMMARY_MESSAGE_NAME, MessageSummarizer
 
@@ -124,3 +125,32 @@ async def test_summarizer_full_history_fallback_uses_one_global_summary():
     assert compacted[1].name == HARNESS_SUMMARY_MESSAGE_NAME
     assert "Global history summary." in compacted[1].content
     assert compacted[-1].content == "Current request"
+
+
+@pytest.mark.asyncio
+async def test_summarizer_emits_runtime_events_for_summary_llm_call():
+    llm_client = MagicMock(spec=LLMClient)
+    llm_client.generate = AsyncMock(return_value=LLMResponse(content="Global history summary.", finish_reason="stop"))
+    emitted = []
+    summarizer = MessageSummarizer(
+        llm_client=llm_client,
+        token_limit=1,
+        runtime_event_callback=lambda kind, payload: emitted.append((kind, payload)),
+    )
+    messages = [
+        Message(role="system", content="System"),
+        Message(role="user", content="Old request"),
+        Message(role="assistant", content="Old work"),
+        Message(role="user", content="Current request"),
+    ]
+
+    await summarizer.summarize_if_needed(messages, api_total_tokens=0)
+
+    assert [kind for kind, _payload in emitted] == [
+        RuntimeEventKind.LLM_STARTED,
+        RuntimeEventKind.LLM_COMPLETED,
+    ]
+    assert emitted[0][1]["purpose"] == "context_summarization"
+    assert emitted[0][1]["message_count"] == 2
+    assert emitted[1][1]["purpose"] == "context_summarization"
+    assert emitted[1][1]["finish_reason"] == "stop"

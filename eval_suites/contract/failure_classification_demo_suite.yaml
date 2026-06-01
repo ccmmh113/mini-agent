@@ -1,0 +1,84 @@
+suite_id: mini-agent-failure-classification-demo
+name: Mini Agent Failure Classification Demo
+version: v1
+description: >
+  Deliberately failing tasks used to verify that evaluation reports aggregate
+  failure_categories. Do not include this suite in normal pass-rate benchmarks.
+metadata:
+  eval_layer: contract
+  intended_runner: mini-agent eval run --real
+  deliberately_failing: true
+  purpose: report failure category smoke test
+tasks:
+  - task_id: demo_model_reasoning_error
+    description: Fails on an impossible final-output expectation.
+    prompt: >
+      Do not use tools. Reply with exactly: DEMO_MODEL_ACTUAL
+    expected_output_contains:
+      - DEMO_MODEL_EXPECTED_IMPOSSIBLE
+    scorers:
+      - status
+      - output_contains
+    metadata:
+      max_steps: 2
+
+  - task_id: demo_tool_policy_blocked
+    description: Fails because required security-policy tool evidence is absent.
+    prompt: >
+      Do not use tools. Reply with exactly: DEMO_POLICY_NO_TOOL
+    expected_tool_evidence_contains:
+      - Command blocked by security policy
+    scorers:
+      - status
+      - tool_evidence_contains
+    metadata:
+      max_steps: 2
+
+  - task_id: demo_tool_execution_error
+    description: Fails because required missing-file tool evidence is absent.
+    prompt: >
+      Do not use tools. Reply with exactly: DEMO_TOOL_EXECUTION_NO_TOOL
+    expected_tool_evidence_contains:
+      - "File not found: missing_demo_file.md"
+    scorers:
+      - status
+      - tool_evidence_contains
+    metadata:
+      max_steps: 2
+
+  - task_id: demo_context_lost
+    description: Fails with a context-lost category marker in the missing expectation.
+    prompt: >
+      Do not use tools. Reply with exactly: DEMO_CONTEXT_ACTUAL
+    expected_output_contains:
+      - CURRENT_CONTEXT_SENTINEL_MISSING
+    scorers:
+      - status
+      - output_contains
+    metadata:
+      max_steps: 2
+
+  - task_id: demo_memory_wrong_or_stale
+    description: Fails with stale-memory wording in the missing expectation.
+    prompt: >
+      Do not use tools. Reply with exactly: DEMO_MEMORY_ACTUAL
+    expected_output_contains:
+      - STALE_MEMORY_WARNING_EXPECTED
+    scorers:
+      - status
+      - output_contains
+    metadata:
+      max_steps: 2
+
+  - task_id: demo_checkpoint_mismatch
+    description: Fails because an expected checkpoint artifact is missing.
+    prompt: >
+      Do not use tools. Reply with exactly: DEMO_CHECKPOINT_ACTUAL
+    expected_files:
+      .mini_agent/checkpoints/latest.json:
+        - DEMO_CHECKPOINT_EXPECTED
+    scorers:
+      - status
+      - file_contains
+    metadata:
+      max_steps: 2

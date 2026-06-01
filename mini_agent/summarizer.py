@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+from uuid import uuid4
 
 import tiktoken
 
@@ -17,6 +18,7 @@ from .context_budget import (
     estimate_tool_tokens as estimate_request_tool_tokens,
 )
 from .llm import LLMClient
+from .runtime_events import RuntimeEventKind
 from .schema import Message
 
 HARNESS_SUMMARY_MESSAGE_NAME = "harness_execution_summary"
@@ -777,11 +779,18 @@ class MessageSummarizer:
         llm_client: LLMClient,
         token_limit: int,
         renderer: AgentConsoleRenderer | None = None,
+        runtime_event_callback: Callable[[RuntimeEventKind, dict[str, Any]], None] | None = None,
     ):
         self.llm = llm_client
         self.token_limit = token_limit
         self.renderer = renderer or AgentConsoleRenderer()
+        self.runtime_event_callback = runtime_event_callback
         self._skip_next_token_check = False
+
+    def _emit_llm_runtime_event(self, kind: RuntimeEventKind, payload: dict[str, Any]) -> None:
+        if self.runtime_event_callback is None:
+            return
+        self.runtime_event_callback(kind, payload)
 
     async def summarize_if_needed(
         self,
@@ -949,6 +958,15 @@ class MessageSummarizer:
                 result_preview = msg.content if isinstance(msg.content, str) else str(msg.content)
                 summary_content += f"  <- 工具返回: {result_preview}...\n"
 
+        call_id = f"llm-{uuid4().hex}"
+        self._emit_llm_runtime_event(
+            RuntimeEventKind.LLM_STARTED,
+            {
+                "call_id": call_id,
+                "purpose": "context_summarization",
+                "message_count": 2,
+            },
+        )
         try:
             summary_prompt = f"""请简洁总结下面这段 Agent 执行过程：
 
@@ -971,10 +989,26 @@ class MessageSummarizer:
                 ]
             )
 
+            self._emit_llm_runtime_event(
+                RuntimeEventKind.LLM_COMPLETED,
+                {
+                    "call_id": call_id,
+                    "purpose": "context_summarization",
+                    "finish_reason": response.finish_reason,
+                },
+            )
             self.renderer.summary_round_success(round_num)
             return response.content
 
         except Exception as exc:
+            self._emit_llm_runtime_event(
+                RuntimeEventKind.LLM_FAILED,
+                {
+                    "call_id": call_id,
+                    "purpose": "context_summarization",
+                    "error": f"{type(exc).__name__}: {str(exc)}",
+                },
+            )
             self.renderer.summary_round_failed(round_num, exc)
             return summary_content
 
@@ -996,6 +1030,15 @@ class MessageSummarizer:
             if msg.name:
                 summary_content += f"   name: {msg.name}\n"
 
+        call_id = f"llm-{uuid4().hex}"
+        self._emit_llm_runtime_event(
+            RuntimeEventKind.LLM_STARTED,
+            {
+                "call_id": call_id,
+                "purpose": "context_summarization",
+                "message_count": 2,
+            },
+        )
         try:
             summary_prompt = f"""请将下面这段 Agent 历史上下文压缩成一个可靠的全量摘要：
 
@@ -1018,10 +1061,26 @@ class MessageSummarizer:
                 ]
             )
 
+            self._emit_llm_runtime_event(
+                RuntimeEventKind.LLM_COMPLETED,
+                {
+                    "call_id": call_id,
+                    "purpose": "context_summarization",
+                    "finish_reason": response.finish_reason,
+                },
+            )
             self.renderer.summary_round_success(1)
             return response.content
 
         except Exception as exc:
+            self._emit_llm_runtime_event(
+                RuntimeEventKind.LLM_FAILED,
+                {
+                    "call_id": call_id,
+                    "purpose": "context_summarization",
+                    "error": f"{type(exc).__name__}: {str(exc)}",
+                },
+            )
             self.renderer.summary_round_failed(1, exc)
             return summary_content
 

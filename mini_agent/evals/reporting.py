@@ -27,15 +27,22 @@ def format_eval_report(report: EvalRunReport) -> str:
         f"# Evaluation Report: {report.suite.name}",
         "",
         f"**Suite:** `{report.suite.suite_key}`",
-        f"**Eval Run:** `{report.eval_run_id}`",
-        f"**Cases:** {report.case_count}",
-        f"**Failed:** {report.failed}",
-        f"**Pass Rate:** {_format_percent(report.pass_rate)}",
-        f"**Tokens:** {report.total_tokens}",
-        f"**Cost:** {report.total_cost:.4f}",
-        f"**Duration:** {_format_duration(report.total_duration_ms)}",
-        "",
     ]
+    eval_layer = _suite_eval_layer(report)
+    if eval_layer:
+        lines.append(f"**Eval Layer:** {eval_layer}")
+    lines.extend(
+        [
+            f"**Eval Run:** `{report.eval_run_id}`",
+            f"**Cases:** {report.case_count}",
+            f"**Failed:** {report.failed}",
+            f"**Pass Rate:** {_format_percent(report.pass_rate)}",
+            f"**Tokens:** {report.total_tokens}",
+            f"**Cost:** {report.total_cost:.4f}",
+            f"**Duration:** {_format_duration(report.total_duration_ms)}",
+            "",
+        ]
+    )
 
     metrics = report.metadata.get("metrics") if isinstance(report.metadata, dict) else None
     if isinstance(metrics, dict):
@@ -75,8 +82,8 @@ def format_eval_report(report: EvalRunReport) -> str:
             "",
             "## Task Results",
             "",
-            "| Candidate | Task | Passed | Score | Status | Duration | Tokens | Cost | Trace Run | Failure |",
-            "| --- | --- | --- | ---: | --- | ---: | ---: | ---: | --- | --- |",
+            "| Candidate | Task | Passed | Score | Status | Duration | Tokens | Cost | Trace Run | Failure Category | Failed Scorers | Failure |",
+            "| --- | --- | --- | ---: | --- | ---: | ---: | ---: | --- | --- | --- | --- |",
         ]
     )
     for result in report.results:
@@ -93,6 +100,8 @@ def format_eval_report(report: EvalRunReport) -> str:
                     str(result.total_tokens),
                     f"{result.total_cost:.4f}",
                     f"`{result.agent_run_id}`" if result.agent_run_id else "",
+                    _format_failure_category(result),
+                    _format_failed_scorers(result),
                     result.failure_reason or "",
                 ]
             )
@@ -109,6 +118,7 @@ def _format_metrics_section(metrics: dict) -> list[str]:
     cost = metrics.get("cost", {})
     max_steps = metrics.get("max_steps", {})
     tool_failures = metrics.get("tool_evidence_failures", {})
+    failure_categories = metrics.get("failure_categories", {})
     scorer_failures = metrics.get("scorer_failures", {})
     trace_linkage = metrics.get("trace_linkage", {})
     context = metrics.get("context_governance", {})
@@ -129,6 +139,7 @@ def _format_metrics_section(metrics: dict) -> list[str]:
         f"- Cost per passed task: {float(cost.get('per_passed', 0.0)):.4f}",
         f"- Max-step rate: {_format_percent(float(max_steps.get('rate', 0.0)))} ({int(max_steps.get('count', 0))})",
         f"- Tool-evidence failure rate: {_format_percent(float(tool_failures.get('rate', 0.0)))} ({int(tool_failures.get('count', 0))})",
+        f"- Failure categories: {_format_failure_categories(failure_categories)}",
         f"- Scorer failures: {scorer_text}",
         f"- Trace linkage rate: {_format_percent(float(trace_linkage.get('rate', 0.0)))} ({int(trace_linkage.get('count', 0))})",
         f"- Compression trigger rate: {_format_percent(float(compression_triggered.get('rate', 0.0)))} ({int(compression_triggered.get('count', 0))})",
@@ -177,9 +188,41 @@ def _format_percent(value: float) -> str:
     return f"{value * 100:.2f}%"
 
 
+def _format_failure_categories(categories: dict) -> str:
+    if not categories:
+        return "none"
+    parts = []
+    for category, data in sorted(categories.items()):
+        if not isinstance(data, dict):
+            continue
+        parts.append(f"{category}={int(data.get('count', 0))} ({_format_percent(float(data.get('rate', 0.0)))})")
+    return ", ".join(parts) or "none"
+
+
 def _format_duration(duration_ms: float) -> str:
     return f"{duration_ms:.0f}ms"
 
 
 def _format_score(result: EvalResult) -> str:
     return f"{result.score.score:g}/{result.score.max_score:g}"
+
+
+def _suite_eval_layer(report: EvalRunReport) -> str:
+    if not isinstance(report.suite.metadata, dict):
+        return ""
+    layer = report.suite.metadata.get("eval_layer")
+    return str(layer) if layer else ""
+
+
+def _format_failure_category(result: EvalResult) -> str:
+    if result.passed or not isinstance(result.metadata, dict):
+        return ""
+    category = result.metadata.get("failure_category")
+    return str(category) if category else ""
+
+
+def _format_failed_scorers(result: EvalResult) -> str:
+    if result.passed:
+        return ""
+    reasons = [str(reason) for reason in result.score.failure_reasons if reason]
+    return "; ".join(reasons)

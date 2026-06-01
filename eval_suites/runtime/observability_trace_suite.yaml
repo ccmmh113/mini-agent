@@ -5,6 +5,7 @@ description: >
   Module-level suite for trace and eval linkage. Run with --db, then verify
   eval_results.agent_run_id joins to agent_runs.run_id and tool/LLM rows exist.
 metadata:
+  eval_layer: runtime
   module: observability
   verification_sql:
     - "select count(*) from eval_results er join agent_runs ar on ar.run_id = er.agent_run_id;"

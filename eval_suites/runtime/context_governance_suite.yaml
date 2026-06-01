@@ -7,6 +7,7 @@ description: >
   retaining the current task, ignoring stale instructions, grounding answers in
   file evidence, and completing multi-step workflows after context compaction.
 metadata:
+  eval_layer: runtime
   intended_runner: mini-agent eval run --real
   purpose:
     - Verify compression happens under constrained token budgets.

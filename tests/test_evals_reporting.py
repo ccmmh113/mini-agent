@@ -11,6 +11,7 @@ def test_format_eval_report_includes_summary_candidate_table_and_trace_ids():
         suite_id="smoke",
         name="Smoke Suite",
         version="1",
+        metadata={"eval_layer": "capability"},
         tasks=[
             EvalTask(task_id="direct", prompt="Answer directly"),
             EvalTask(task_id="write", prompt="Write a file"),
@@ -65,6 +66,7 @@ def test_format_eval_report_includes_summary_candidate_table_and_trace_ids():
                 total_tokens=30,
                 total_cost=0.03,
                 failure_reason="missing output",
+                metadata={"failure_category": "model_reasoning_error"},
             ),
         ],
     )
@@ -73,12 +75,17 @@ def test_format_eval_report_includes_summary_candidate_table_and_trace_ids():
 
     assert markdown.startswith("# Evaluation Report: Smoke Suite")
     assert "**Suite:** `smoke@1`" in markdown
+    assert "**Eval Layer:** capability" in markdown
     assert "**Eval Run:** `eval-1`" in markdown
     assert "**Pass Rate:** 66.67%" in markdown
     assert "| Candidate | Model | Cases | Failed | Pass Rate | Tokens | Cost | Duration |" in markdown
     assert "| Model A | `gpt-a` | 2 | 0 | 100.00% | 30 | 0.0300 | 300ms |" in markdown
     assert "| Model B | `gpt-b` | 1 | 1 | 0.00% | 30 | 0.0300 | 300ms |" in markdown
-    assert "| model-b | direct | FAIL | 3/4 | failed | 300ms | 30 | 0.0300 | `run-b-direct` | missing output |" in markdown
+    assert "| Candidate | Task | Passed | Score | Status | Duration | Tokens | Cost | Trace Run | Failure Category | Failed Scorers | Failure |" in markdown
+    assert (
+        "| model-b | direct | FAIL | 3/4 | failed | 300ms | 30 | 0.0300 | "
+        "`run-b-direct` | model_reasoning_error | missing output | missing output |"
+    ) in markdown
 
 
 def test_format_eval_report_includes_metrics_section_when_present():
@@ -100,6 +107,10 @@ def test_format_eval_report_includes_metrics_section_when_present():
                 "cost": {"per_passed": 0.05},
                 "max_steps": {"count": 1, "rate": 0.25},
                 "tool_evidence_failures": {"count": 2, "rate": 0.5},
+                "failure_categories": {
+                    "model_reasoning_error": {"count": 1, "rate": 0.25},
+                    "tool_policy_blocked": {"count": 1, "rate": 0.25},
+                },
                 "scorer_failures": {"status": 1, "tool_evidence_contains": 2},
                 "trace_linkage": {"count": 3, "rate": 0.75},
                 "context_governance": {
@@ -141,6 +152,7 @@ def test_format_eval_report_includes_metrics_section_when_present():
     assert "- Cost per passed task: 0.0500" in markdown
     assert "- Max-step rate: 25.00% (1)" in markdown
     assert "- Tool-evidence failure rate: 50.00% (2)" in markdown
+    assert "- Failure categories: model_reasoning_error=1 (25.00%), tool_policy_blocked=1 (25.00%)" in markdown
     assert "- Scorer failures: status=1, tool_evidence_contains=2" in markdown
     assert "- Trace linkage rate: 75.00% (3)" in markdown
     assert "- Compression trigger rate: 50.00% (2)" in markdown

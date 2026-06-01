@@ -1,22 +1,33 @@
 """Integration tests for the MiniMax ACP adapter."""
 
+import json
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
+from acp import RequestPermissionResponse
+from acp.schema import AllowedOutcome
 
 from mini_agent.acp import MiniMaxACPAgent
+from mini_agent.checkpoint import CheckpointStore
 from mini_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
 from mini_agent.runtime_events import RuntimeEventKind, new_runtime_event
 from mini_agent.schema import FunctionCall, LLMResponse, ToolCall
+from mini_agent.schema import Message
 from mini_agent.tools.base import Tool, ToolResult
 
 
 class DummyConn:
     def __init__(self):
         self.updates = []
+        self.permission_requests = []
 
     async def sessionUpdate(self, payload):
         self.updates.append(payload)
+
+    async def requestPermission(self, payload):
+        self.permission_requests.append(payload)
+        return RequestPermissionResponse(outcome=AllowedOutcome(outcome="selected", optionId="allow_once"))
 
 
 class DummyLLM:
@@ -39,6 +50,30 @@ class DummyLLM:
                 finish_reason="tool",
             )
         return LLMResponse(content="done", thinking=None, tool_calls=None, finish_reason="stop")
+
+
+class BashPermissionLLM:
+    def __init__(self):
+        self.calls = 0
+
+    async def generate(self, messages, tools):
+        self.calls += 1
+        if self.calls == 1:
+            return LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="bash1",
+                        type="function",
+                        function=FunctionCall(
+                            name="bash",
+                            arguments={"command": "echo approved", "run_in_background": True},
+                        ),
+                    )
+                ],
+                finish_reason="tool",
+            )
+        return LLMResponse(content="done", tool_calls=None, finish_reason="stop")
 
 
 class EchoTool(Tool):
@@ -100,6 +135,131 @@ async def test_acp_prompt_consumes_agent_run_stream(acp_agent):
     assert response.stopReason == "end_turn"
     assert consumed == [state.cancel_event]
     assert any("streamed" in str(update) for update in conn.updates)
+
+
+@pytest.mark.asyncio
+async def test_acp_session_uses_shared_agent_runtime_wiring(tmp_path):
+    config = Config(
+        llm=LLMConfig(api_key="test-key"),
+        agent=AgentConfig(
+            max_steps=3,
+            workspace_dir=str(tmp_path),
+            token_limit=2345,
+            request_context_limit=4,
+        ),
+        tools=ToolsConfig(
+            enable_bash=False,
+            enable_file_tools=False,
+            enable_note=False,
+            enable_task_memory=True,
+        ),
+    )
+    agent = MiniMaxACPAgent(DummyConn(), config, DummyLLM(), [EchoTool()], "system")
+
+    session = await agent.newSession(SimpleNamespace(cwd=None))
+    runtime_agent = agent._sessions[session.sessionId].agent
+
+    assert runtime_agent.token_limit == 2345
+    assert runtime_agent.request_context_builder.max_recent_messages == 4
+    assert runtime_agent.request_context_builder.layer_budgets == config.agent.context_layer_budgets.to_prompt_layer_budgets()
+    assert runtime_agent.checkpoint_store is not None
+    assert runtime_agent.task_memory_hook is not None
+
+
+@pytest.mark.asyncio
+async def test_acp_prompt_persists_ide_trace_with_session_metadata(tmp_path):
+    config = Config(
+        llm=LLMConfig(api_key="test-key"),
+        agent=AgentConfig(max_steps=3, workspace_dir=str(tmp_path)),
+        tools=ToolsConfig(
+            enable_bash=False,
+            enable_file_tools=False,
+            enable_note=False,
+            enable_task_memory=False,
+        ),
+    )
+    agent = MiniMaxACPAgent(DummyConn(), config, DummyLLM(), [EchoTool()], "system")
+    session = await agent.newSession(SimpleNamespace(cwd=None))
+
+    response = await agent.prompt(SimpleNamespace(sessionId=session.sessionId, prompt=[{"text": "hello"}]))
+
+    assert response.stopReason == "end_turn"
+    trace_db = tmp_path / ".mini_agent" / "traces.sqlite3"
+    with sqlite3.connect(trace_db) as connection:
+        row = connection.execute(
+            "SELECT status, metadata_json FROM agent_runs"
+        ).fetchone()
+        event_count = connection.execute("SELECT count(*) FROM run_events").fetchone()[0]
+
+    assert row[0] == "completed"
+    metadata = json.loads(row[1])
+    assert metadata["source"] == "acp"
+    assert metadata["acp_session_id"] == session.sessionId
+    assert metadata["client"] == "jetbrains-acp"
+    assert event_count > 0
+
+
+@pytest.mark.asyncio
+async def test_acp_bash_confirmation_uses_permission_request(tmp_path):
+    config = Config(
+        llm=LLMConfig(api_key="test-key"),
+        agent=AgentConfig(max_steps=3, workspace_dir=str(tmp_path)),
+        tools=ToolsConfig(
+            enable_bash=True,
+            enable_file_tools=False,
+            enable_note=False,
+            enable_task_memory=False,
+            enable_bash_confirmation=True,
+        ),
+    )
+    conn = DummyConn()
+    agent = MiniMaxACPAgent(conn, config, BashPermissionLLM(), [], "system")
+    session = await agent.newSession(SimpleNamespace(cwd=None))
+
+    response = await agent.prompt(SimpleNamespace(sessionId=session.sessionId, prompt=[{"text": "run bash"}]))
+
+    assert response.stopReason == "end_turn"
+    assert len(conn.permission_requests) == 1
+    request = conn.permission_requests[0]
+    assert request.sessionId == session.sessionId
+    assert request.toolCall.toolCallId == "bash"
+    assert request.toolCall.kind == "execute"
+    assert {option.optionId for option in request.options} == {"allow_once", "reject_once"}
+
+
+@pytest.mark.asyncio
+async def test_acp_load_session_restores_workspace_checkpoint(tmp_path):
+    config = Config(
+        llm=LLMConfig(api_key="test-key"),
+        agent=AgentConfig(max_steps=3, workspace_dir=str(tmp_path)),
+        tools=ToolsConfig(
+            enable_bash=False,
+            enable_file_tools=False,
+            enable_note=False,
+            enable_task_memory=False,
+        ),
+    )
+    CheckpointStore(tmp_path / ".mini_agent" / "checkpoints").save(
+        step=1,
+        reason="completed",
+        messages=[
+            Message(role="system", content="system"),
+            Message(role="user", content="restore me"),
+            Message(role="assistant", content="restored answer"),
+        ],
+        workspace_dir=tmp_path,
+        available_tools=["echo"],
+    )
+    agent = MiniMaxACPAgent(DummyConn(), config, DummyLLM(), [EchoTool()], "system")
+
+    response = await agent.loadSession(SimpleNamespace(cwd=str(tmp_path), sessionId="restore-1", mcpServers=[]))
+
+    assert response is not None
+    assert "restore-1" in agent._sessions
+    assert [message.content for message in agent._sessions["restore-1"].agent.messages[-2:]] == [
+        "restore me",
+        "restored answer",
+    ]
 
 
 @pytest.mark.asyncio

@@ -238,7 +238,7 @@ async def test_tool_runtime_records_workspace_diff_for_created_files(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_tool_runtime_traces_successful_write_file_calls(tmp_path):
+async def test_tool_runtime_does_not_record_trace_directly_for_write_file(tmp_path):
     recorder = RuntimeTraceRecorder()
     context = RunContext(workspace_dir=tmp_path, run_id="run-1", step_index=2, trace_recorder=recorder)
     runtime = ToolRuntime({"write_file": WriteTool(workspace_dir=str(tmp_path))}, context)
@@ -249,26 +249,13 @@ async def test_tool_runtime_traces_successful_write_file_calls(tmp_path):
     )
 
     assert result.success
-    assert [event.kind for event in recorder.events] == [
-        TraceEventKind.TOOL_STARTED,
-        TraceEventKind.TOOL_COMPLETED,
-    ]
-    call = recorder.tool_calls[0]
-    assert call.run_id == "run-1"
-    assert call.step_index == 2
-    assert call.tool_name == "write_file"
-    assert call.arguments == {"path": "created.txt", "content": "[REDACTED]"}
-    assert call.started_at
-    assert call.ended_at
-    assert call.duration_ms >= 0
-    assert call.success is True
-    assert call.error is None
-    assert call.result_summary
-    assert call.affected_paths == ["created.txt"]
+    assert recorder.events == []
+    assert recorder.tool_calls == []
+    assert result.metadata["affected_paths"] == ["created.txt"]
 
 
 @pytest.mark.asyncio
-async def test_tool_runtime_traces_blocked_bash_policy_outcomes(tmp_path):
+async def test_tool_runtime_does_not_record_trace_directly_for_blocked_bash(tmp_path):
     recorder = RuntimeTraceRecorder()
     context = RunContext(workspace_dir=tmp_path, run_id="run-1", trace_recorder=recorder)
     runtime = ToolRuntime({"bash": BashTool(workspace_dir=str(tmp_path))}, context)
@@ -276,19 +263,13 @@ async def test_tool_runtime_traces_blocked_bash_policy_outcomes(tmp_path):
     result = await runtime.execute("bash", {"command": "rm -rf ./important"})
 
     assert not result.success
-    assert [event.kind for event in recorder.events] == [
-        TraceEventKind.TOOL_STARTED,
-        TraceEventKind.TOOL_BLOCKED,
-    ]
-    call = recorder.tool_calls[0]
-    assert call.tool_name == "bash"
-    assert call.success is False
-    assert call.policy_outcome == "blocked"
-    assert call.error == result.error
+    assert result.metadata["policy_outcome"] == "blocked"
+    assert recorder.events == []
+    assert recorder.tool_calls == []
 
 
 @pytest.mark.asyncio
-async def test_tool_runtime_tracing_ignores_malformed_affected_paths_metadata(tmp_path):
+async def test_tool_runtime_direct_trace_remains_disabled_with_malformed_metadata(tmp_path):
     recorder = RuntimeTraceRecorder()
     context = RunContext(workspace_dir=tmp_path, run_id="run-1", trace_recorder=recorder)
     runtime = ToolRuntime({"malformed_metadata": MalformedMetadataTool()}, context)
@@ -297,10 +278,8 @@ async def test_tool_runtime_tracing_ignores_malformed_affected_paths_metadata(tm
 
     assert result.success
     assert result.content == "ok sample"
-    assert [event.kind for event in recorder.events] == [
-        TraceEventKind.TOOL_STARTED,
-        TraceEventKind.TOOL_COMPLETED,
-    ]
+    assert recorder.events == []
+    assert recorder.tool_calls == []
 
 
 @pytest.mark.asyncio
@@ -316,11 +295,8 @@ async def test_tool_runtime_finalizes_trace_when_observer_raises(tmp_path):
     with pytest.raises(RuntimeError, match="observer failed"):
         await runtime.execute("runtime_dummy", {"value": "sample"})
 
-    assert recorder.tool_calls[0].success is True
-    assert [event.kind for event in recorder.events] == [
-        TraceEventKind.TOOL_STARTED,
-        TraceEventKind.TOOL_COMPLETED,
-    ]
+    assert recorder.events == []
+    assert recorder.tool_calls == []
 
 
 @pytest.mark.asyncio

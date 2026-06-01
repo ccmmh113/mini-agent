@@ -15,6 +15,7 @@ from mini_agent.checkpoint import CheckpointStore
 from mini_agent.config import Config
 from mini_agent.observability import RunStatus, TraceEventKind
 from mini_agent.observability import SQLiteTraceStore, StoreTraceRecorder
+from mini_agent.runtime_consumers import CheckpointRuntimeEventConsumer, TraceRuntimeEventConsumer, consume_runtime_events
 from mini_agent.runtime_events import RuntimeEventKind
 from mini_agent.schema import FunctionCall, LLMResponse, Message, TokenUsage, ToolCall
 from mini_agent.tools.base import Tool, ToolResult
@@ -53,6 +54,14 @@ class SilentRenderer:
         return _noop
 
 
+class FailingRenderer:
+    def __getattr__(self, name):
+        def _fail(*args, **kwargs):
+            raise AssertionError(f"Agent renderer should not be called from run_stream: {name}")
+
+        return _fail
+
+
 class AgentTraceRecorder:
     def __init__(self):
         self.runs = []
@@ -77,6 +86,15 @@ class AgentTraceRecorder:
         self.events.append(event)
 
 
+class RuntimeEventCollector:
+    def __init__(self):
+        self.events = []
+
+    async def handle(self, event):
+        self.events.append(event)
+        return None
+
+
 def _silence_agent_renderer(agent: Agent) -> Agent:
     renderer = SilentRenderer()
     agent.renderer = renderer
@@ -87,6 +105,18 @@ def _silence_agent_renderer(agent: Agent) -> Agent:
 
 async def _collect_runtime_events(agent: Agent, cancel_event: asyncio.Event | None = None):
     return [event async for event in agent.run_stream(cancel_event=cancel_event)]
+
+
+def _without_checkpoint_events(events):
+    return [
+        event
+        for event in events
+        if event.kind
+        not in {
+            RuntimeEventKind.CHECKPOINT_REQUESTED,
+            RuntimeEventKind.CHECKPOINT_SAVED,
+        }
+    ]
 
 
 def _mock_bash_llm(command: str, run_in_background: bool = False):
@@ -134,20 +164,128 @@ async def test_agent_run_stream_emits_completed_events(tmp_path):
 
     events = await _collect_runtime_events(agent)
 
-    assert [event.kind for event in events] == [
+    visible_events = _without_checkpoint_events(events)
+    assert [event.kind for event in visible_events] == [
         RuntimeEventKind.RUN_STARTED,
         RuntimeEventKind.STEP_STARTED,
         RuntimeEventKind.LLM_STARTED,
         RuntimeEventKind.LLM_COMPLETED,
         RuntimeEventKind.ASSISTANT_MESSAGE,
+        RuntimeEventKind.STEP_COMPLETED,
         RuntimeEventKind.RUN_COMPLETED,
     ]
-    assert events[0].payload == {"workspace_dir": str(agent.workspace_dir)}
-    assert events[1].payload["step_index"] == 1
-    assert events[2].payload["message_count"] == 2
-    assert events[3].payload["finish_reason"] == "stop"
-    assert events[4].payload == {"text": "done"}
-    assert events[-1].payload == {"steps": 1, "final_output": "done"}
+    assert visible_events[0].payload == {
+        "workspace_dir": str(agent.workspace_dir),
+        "model": None,
+        "metadata": {"goal": "finish"},
+    }
+    assert visible_events[1].payload["step_index"] == 1
+    assert visible_events[2].payload["message_count"] == 2
+    assert visible_events[3].payload["finish_reason"] == "stop"
+    assert visible_events[4].payload == {"text": "done"}
+    assert visible_events[5].payload["stop_reason"] == "completed"
+    assert visible_events[-1].payload == {"steps": 1, "final_output": "done"}
+
+
+@pytest.mark.asyncio
+async def test_agent_run_stream_does_not_render_directly(tmp_path):
+    llm_client = MagicMock(spec=LLMClient)
+    llm_client.generate = AsyncMock(return_value=LLMResponse(content="done", tool_calls=None, finish_reason="stop"))
+    agent = Agent(
+        llm_client=llm_client,
+        system_prompt="System",
+        tools=[],
+        workspace_dir=str(tmp_path),
+    )
+    renderer = FailingRenderer()
+    agent.renderer = renderer
+    agent.message_summarizer.renderer = renderer
+    agent.compression_pipeline.renderer = renderer
+    agent.add_user_message("finish")
+
+    events = await _collect_runtime_events(agent)
+
+    assert events[-1].kind is RuntimeEventKind.RUN_COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_agent_run_stream_does_not_record_trace_directly(tmp_path):
+    recorder = AgentTraceRecorder()
+    llm_client = MagicMock(spec=LLMClient)
+    llm_client.generate = AsyncMock(return_value=LLMResponse(content="done", tool_calls=None, finish_reason="stop"))
+    agent = _silence_agent_renderer(
+        Agent(
+            llm_client=llm_client,
+            system_prompt="System",
+            tools=[],
+            workspace_dir=str(tmp_path),
+            trace_recorder=recorder,
+        )
+    )
+    agent.add_user_message("finish")
+
+    events = await _collect_runtime_events(agent)
+
+    assert events[-1].kind is RuntimeEventKind.RUN_COMPLETED
+    assert recorder.runs == []
+    assert recorder.steps == []
+    assert recorder.llm_calls == []
+    assert recorder.tool_calls == []
+    assert recorder.events == []
+
+
+@pytest.mark.asyncio
+async def test_trace_runtime_event_consumer_records_agent_trace_from_events(tmp_path):
+    recorder = AgentTraceRecorder()
+    llm_client = MagicMock(spec=LLMClient)
+    llm_client.model = "gpt-test"
+    llm_client.generate = AsyncMock(
+        side_effect=[
+            LLMResponse(
+                content="Need to use a tool",
+                tool_calls=[
+                    ToolCall(
+                        id="call_1",
+                        type="function",
+                        function=FunctionCall(name="dummy_tool", arguments={"value": "sample"}),
+                    )
+                ],
+                finish_reason="tool_calls",
+                usage=TokenUsage(prompt_tokens=10, completion_tokens=2, total_tokens=12, cached_tokens=3),
+            ),
+            LLMResponse(
+                content="done",
+                tool_calls=None,
+                finish_reason="stop",
+                usage=TokenUsage(prompt_tokens=8, completion_tokens=1, total_tokens=9),
+            ),
+        ]
+    )
+    agent = _silence_agent_renderer(
+        Agent(
+            llm_client=llm_client,
+            system_prompt="System",
+            tools=[DummyTool()],
+            workspace_dir=str(tmp_path),
+            trace_recorder=recorder,
+        )
+    )
+    agent.add_user_message("run dummy tool")
+
+    await consume_runtime_events(agent.run_stream(), [TraceRuntimeEventConsumer(recorder)])
+
+    assert recorder.runs[0].status is RunStatus.RUNNING
+    assert recorder.runs[-1].status is RunStatus.COMPLETED
+    assert recorder.runs[-1].terminal_reason == "completed"
+    assert recorder.runs[-1].total_steps == 2
+    assert recorder.runs[-1].total_tokens == 21
+    assert recorder.llm_calls[-1].finish_reason == "stop"
+    assert recorder.llm_calls[0].cached_tokens == 3
+    assert recorder.steps[-1].stop_reason == "completed"
+    assert recorder.tool_calls[-1].tool_name == "dummy_tool"
+    assert recorder.tool_calls[-1].success is True
+    assert recorder.events[0].kind is TraceEventKind.RUN_STARTED
+    assert recorder.events[-1].kind is TraceEventKind.RUN_COMPLETED
 
 
 @pytest.mark.asyncio
@@ -210,12 +348,12 @@ async def test_agent_run_stream_emits_tool_events(tmp_path):
         "tool_name": "dummy_tool",
         "arguments": {"value": "sample"},
     }
-    assert completed[0].payload == {
+    assert completed[0].payload.items() >= {
         "tool_call_id": "call_1",
         "tool_name": "dummy_tool",
         "success": True,
         "content": "processed sample",
-    }
+    }.items()
     assert events[-1].kind is RuntimeEventKind.RUN_COMPLETED
     assert events[-1].payload["final_output"] == "done"
 
@@ -260,11 +398,51 @@ async def test_agent_run_stream_emits_failed_event_on_llm_error(tmp_path):
 
     events = await _collect_runtime_events(agent)
 
-    assert events[-2].kind is RuntimeEventKind.LLM_FAILED
-    assert events[-2].payload["error"] == "RuntimeError: provider down"
-    assert events[-1].kind is RuntimeEventKind.RUN_FAILED
-    assert events[-1].payload["reason"] == "llm_failed"
-    assert "LLM call failed" in events[-1].payload["final_output"]
+    visible_events = _without_checkpoint_events(events)
+    assert visible_events[-3].kind is RuntimeEventKind.LLM_FAILED
+    assert visible_events[-3].payload["error"] == "RuntimeError: provider down"
+    assert visible_events[-2].kind is RuntimeEventKind.STEP_COMPLETED
+    assert visible_events[-2].payload["stop_reason"] == "llm_failed"
+    assert visible_events[-1].kind is RuntimeEventKind.RUN_FAILED
+    assert visible_events[-1].payload["reason"] == "llm_failed"
+    assert "LLM call failed" in visible_events[-1].payload["final_output"]
+
+
+@pytest.mark.asyncio
+async def test_agent_run_stream_emits_token_usage_event(tmp_path):
+    llm_client = MagicMock(spec=LLMClient)
+    llm_client.generate = AsyncMock(
+        return_value=LLMResponse(
+            content="done",
+            tool_calls=None,
+            finish_reason="stop",
+            usage=TokenUsage(prompt_tokens=10, completion_tokens=2, total_tokens=12, cached_tokens=3),
+        )
+    )
+    agent = _silence_agent_renderer(
+        Agent(
+            llm_client=llm_client,
+            system_prompt="System",
+            tools=[],
+            workspace_dir=str(tmp_path),
+        )
+    )
+    agent.add_user_message("finish")
+
+    events = await _collect_runtime_events(agent)
+
+    usage_events = [event for event in events if event.kind is RuntimeEventKind.TOKEN_USAGE_REPORTED]
+    assert len(usage_events) == 1
+    assert usage_events[0].payload["call_id"].startswith("llm-")
+    assert usage_events[0].payload.items() >= {
+        "step_index": 1,
+        "prompt_tokens": 10,
+        "completion_tokens": 2,
+        "total_tokens": 12,
+        "cached_tokens": 3,
+        "cache_write_tokens": 0,
+        "cost": None,
+    }.items()
 
 
 @pytest.mark.asyncio
@@ -284,11 +462,12 @@ async def test_agent_run_stream_emits_cancelled_event(tmp_path):
 
     events = await _collect_runtime_events(agent, cancel_event=cancel_event)
 
-    assert [event.kind for event in events] == [
+    visible_events = _without_checkpoint_events(events)
+    assert [event.kind for event in visible_events] == [
         RuntimeEventKind.RUN_STARTED,
         RuntimeEventKind.RUN_CANCELLED,
     ]
-    assert events[-1].payload == {"final_output": "Task cancelled by user."}
+    assert visible_events[-1].payload == {"final_output": "Task cancelled by user."}
 
 
 @pytest.mark.asyncio
@@ -315,7 +494,7 @@ async def test_agent_run_stream_emits_max_steps_event(tmp_path):
     events = await _collect_runtime_events(agent)
 
     assert events[-1].kind is RuntimeEventKind.RUN_MAX_STEPS
-    assert events[-1].payload == {"final_output": "Task couldn't be completed after 1 steps."}
+    assert events[-1].payload == {"steps": 1, "final_output": "Task couldn't be completed after 1 steps."}
 
 
 @pytest.mark.asyncio
@@ -377,6 +556,47 @@ async def test_bash_confirmation_denied_by_callback(tmp_path):
     assert "Command execution denied by user confirmation policy." in tool_messages[0].content
     audit_log = tmp_path / ".mini_agent" / "bash_audit.jsonl"
     assert "confirmation_denied" in audit_log.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_agent_run_stream_emits_bash_permission_events(tmp_path):
+    """Permission requests and decisions are observable through run_stream."""
+
+    callback = AsyncMock(return_value=False)
+    agent = _silence_agent_renderer(
+        Agent(
+            llm_client=_mock_bash_llm("echo needs-confirmation", run_in_background=True),
+            system_prompt="System",
+            tools=[BashTool(workspace_dir=str(tmp_path))],
+            workspace_dir=str(tmp_path),
+            tool_confirmation_callback=callback,
+        )
+    )
+    agent.add_user_message("run background command")
+
+    events = await _collect_runtime_events(agent)
+
+    permission_events = [
+        event
+        for event in events
+        if event.kind
+        in {
+            RuntimeEventKind.TOOL_PERMISSION_REQUESTED,
+            RuntimeEventKind.TOOL_PERMISSION_DECIDED,
+        }
+    ]
+    assert [event.kind for event in permission_events] == [
+        RuntimeEventKind.TOOL_PERMISSION_REQUESTED,
+        RuntimeEventKind.TOOL_PERMISSION_DECIDED,
+    ]
+    assert permission_events[0].payload["tool_name"] == "bash"
+    assert permission_events[0].payload["arguments"]["command"] == "echo needs-confirmation"
+    assert permission_events[0].payload["risk_level"] == "medium"
+    assert permission_events[1].payload == {
+        "tool_name": "bash",
+        "approved": False,
+        "outcome": "confirmation_denied",
+    }
 
 
 @pytest.mark.asyncio
@@ -460,9 +680,25 @@ async def test_checkpoint_saved_for_tool_and_completion(tmp_path):
     )
     agent.add_user_message("run dummy tool")
 
-    result = await agent.run()
+    collector = RuntimeEventCollector()
+    await consume_runtime_events(
+        agent.run_stream(),
+        [CheckpointRuntimeEventConsumer(checkpoint_store), collector],
+    )
+    events = collector.events
+    result = events[-1].payload["final_output"]
 
     assert result == "done"
+    checkpoint_events = [event for event in events if event.kind is RuntimeEventKind.CHECKPOINT_SAVED]
+    checkpoint_request_events = [event for event in events if event.kind is RuntimeEventKind.CHECKPOINT_REQUESTED]
+    checkpoint_reasons = [event.payload["reason"] for event in checkpoint_events]
+    checkpoint_request_reasons = [event.payload["reason"] for event in checkpoint_request_events]
+    assert checkpoint_request_reasons == checkpoint_reasons
+    assert checkpoint_reasons[0] == "run_started"
+    assert "assistant_response" in checkpoint_reasons
+    assert "tool_result" in checkpoint_reasons
+    assert checkpoint_reasons[-1] == "completed"
+    assert checkpoint_events[-1].payload["message_count"] == len(agent.messages)
     latest = checkpoint_store.load_latest()
     assert latest is not None
     assert latest["reason"] == "completed"
@@ -479,6 +715,29 @@ async def test_checkpoint_saved_for_tool_and_completion(tmp_path):
     assert episode_file.exists()
     assert EpisodeMemoryStore(str(episode_file)).load()["episodes"]
     assert not long_term_memory_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_agent_run_stream_requests_checkpoint_without_saving_directly(tmp_path):
+    llm_client = MagicMock(spec=LLMClient)
+    llm_client.generate = AsyncMock(return_value=LLMResponse(content="done", tool_calls=None, finish_reason="stop"))
+    checkpoint_store = CheckpointStore(tmp_path / ".mini_agent" / "checkpoints")
+    agent = _silence_agent_renderer(
+        Agent(
+            llm_client=llm_client,
+            system_prompt="System",
+            tools=[],
+            workspace_dir=str(tmp_path),
+            checkpoint_store=checkpoint_store,
+        )
+    )
+    agent.add_user_message("finish")
+
+    events = await _collect_runtime_events(agent)
+
+    assert [event.kind for event in events if event.kind is RuntimeEventKind.CHECKPOINT_SAVED] == []
+    assert [event.kind for event in events if event.kind is RuntimeEventKind.CHECKPOINT_REQUESTED]
+    assert checkpoint_store.load_latest() is None
 
 
 @pytest.mark.asyncio
@@ -546,6 +805,61 @@ async def test_agent_uses_compression_pipeline_before_final_request(tmp_path):
     agent.compression_pipeline.compress_before_request.assert_awaited_once()
     request_messages = llm_client.generate.await_args.kwargs["messages"]
     assert [message.content for message in request_messages[1:]] == ["compressed user"]
+
+
+@pytest.mark.asyncio
+async def test_agent_run_stream_emits_context_compacted_event(tmp_path):
+    llm_client = MagicMock(spec=LLMClient)
+    llm_client.generate = AsyncMock(return_value=LLMResponse(content="done", tool_calls=None, finish_reason="stop"))
+    agent = _silence_agent_renderer(
+        Agent(
+            llm_client=llm_client,
+            system_prompt="System",
+            tools=[DummyTool()],
+            workspace_dir=str(tmp_path),
+        )
+    )
+    agent.add_user_message("original user")
+    compressed_messages = [
+        Message(role="system", content="System"),
+        Message(role="user", content="compressed user"),
+    ]
+
+    class CompressionStub:
+        def __init__(self):
+            self.stats = []
+
+        async def compress_before_request(self, *, messages, api_total_tokens, tools):
+            self.stats.append(
+                {
+                    "compression_triggered": True,
+                    "stage": "compaction",
+                    "before_tokens": 120,
+                    "after_tokens": 70,
+                    "compression_ratio": 0.4167,
+                    "before_message_count": len(messages),
+                    "after_message_count": len(compressed_messages),
+                }
+            )
+            return compressed_messages
+
+    agent.compression_pipeline = CompressionStub()
+
+    events = await _collect_runtime_events(agent)
+
+    compacted_events = [event for event in events if event.kind is RuntimeEventKind.CONTEXT_COMPACTED]
+    assert len(compacted_events) == 1
+    assert compacted_events[0].payload == {
+        "stage": "compaction",
+        "before_tokens": 120,
+        "after_tokens": 70,
+        "compression_ratio": 0.4167,
+        "before_message_count": 2,
+        "after_message_count": 2,
+    }
+    assert [event.kind for event in events].index(RuntimeEventKind.CONTEXT_COMPACTED) < [
+        event.kind for event in events
+    ].index(RuntimeEventKind.LLM_STARTED)
 
 
 @pytest.mark.asyncio

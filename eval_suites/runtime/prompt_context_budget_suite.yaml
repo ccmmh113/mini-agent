@@ -6,6 +6,7 @@ description: >
   token limits and check that current task instructions and workspace evidence
   survive context pressure.
 metadata:
+  eval_layer: runtime
   module: prompt_context_budget
 tasks:
   - task_id: current_task_survives_budget_pressure
