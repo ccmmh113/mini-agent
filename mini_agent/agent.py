@@ -4,7 +4,7 @@ import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 from uuid import uuid4
 
 from .checkpoint import CheckpointStore
@@ -16,6 +16,7 @@ from .observability import LLMCallRecord, NullTraceRecorder, RunRecord, RunStatu
 from .observability import TraceRecorder
 from .request_context import RequestContextBuilder
 from .runtime import RunContext, ToolRuntime
+from .runtime_events import RuntimeEvent, RuntimeEventKind, new_runtime_event
 from .schema import Message, TokenCost, TokenPricing
 from .summarizer import CompressionPipeline, ContextCollapser, MessageCompactor, MessageSummarizer
 from .token_accounting import estimate_token_cost
@@ -223,6 +224,19 @@ class Agent:
         except Exception:
             return
 
+    def _runtime_event(
+        self,
+        kind: RuntimeEventKind,
+        step_index: int = 0,
+        payload: dict[str, Any] | None = None,
+    ) -> RuntimeEvent:
+        return new_runtime_event(
+            run_id=self.run_id or "",
+            kind=kind,
+            step_index=step_index,
+            payload=payload,
+        )
+
     def _trace_run_record(
         self,
         *,
@@ -295,7 +309,21 @@ class Agent:
             return
 
     async def run(self, cancel_event: Optional[asyncio.Event] = None) -> str:
-        """Execute agent loop until task is complete or max steps reached.
+        """Execute agent loop and return the final output string."""
+        final_output = ""
+        terminal_kinds = {
+            RuntimeEventKind.RUN_COMPLETED,
+            RuntimeEventKind.RUN_CANCELLED,
+            RuntimeEventKind.RUN_FAILED,
+            RuntimeEventKind.RUN_MAX_STEPS,
+        }
+        async for event in self.run_stream(cancel_event=cancel_event):
+            if event.kind in terminal_kinds:
+                final_output = str(event.payload.get("final_output", ""))
+        return final_output
+
+    async def run_stream(self, cancel_event: Optional[asyncio.Event] = None) -> AsyncIterator[RuntimeEvent]:
+        """Execute agent loop and yield protocol-neutral runtime events.
 
         Args:
             cancel_event: Optional asyncio.Event that can be set to cancel execution.
@@ -303,7 +331,7 @@ class Agent:
                           (after completing the current step to keep messages consistent).
 
         Returns:
-            The final response content, or error message (including cancellation message).
+            RuntimeEvent objects until a terminal event is yielded.
         """
         # Set cancellation event (can also be set via self.cancel_event before calling run())
         self.last_run_completed = False
@@ -316,6 +344,10 @@ class Agent:
         run_start_time = perf_counter()
         self._trace_run_record(started_at=run_started_at, status=RunStatus.RUNNING, total_steps=0)
         self._trace_event(TraceEventKind.RUN_STARTED, {"workspace_dir": str(self.workspace_dir)})
+        yield self._runtime_event(
+            RuntimeEventKind.RUN_STARTED,
+            payload={"workspace_dir": str(self.workspace_dir)},
+        )
 
         # Auto-start/resume task memory if hook is configured
         if self.task_memory_hook is not None:
@@ -345,7 +377,11 @@ class Agent:
                     total_steps=step,
                 )
                 self._trace_event(TraceEventKind.RUN_CANCELLED, {"step_index": step})
-                return cancel_msg
+                yield self._runtime_event(
+                    RuntimeEventKind.RUN_CANCELLED,
+                    payload={"final_output": cancel_msg},
+                )
+                return
 
             step_start_time = perf_counter()
             step_index = step + 1
@@ -354,6 +390,11 @@ class Agent:
             self.runtime_context.step_index = step_index
             self._trace_step_record(step_id=step_id, step_index=step_index, started_at=step_started_at)
             self._trace_event(TraceEventKind.STEP_STARTED, {"step_id": step_id, "step_index": step_index})
+            yield self._runtime_event(
+                RuntimeEventKind.STEP_STARTED,
+                step_index=step_index,
+                payload={"step_id": step_id, "step_index": step_index},
+            )
             # Get tool list for LLM call
             tool_list = list(self.tools.values())
 
@@ -382,6 +423,11 @@ class Agent:
                 TraceEventKind.LLM_STARTED,
                 {"call_id": llm_call_id, "step_index": step_index, "message_count": len(request_messages)},
             )
+            yield self._runtime_event(
+                RuntimeEventKind.LLM_STARTED,
+                step_index=step_index,
+                payload={"call_id": llm_call_id, "step_index": step_index, "message_count": len(request_messages)},
+            )
 
             try:
                 response = await self.llm.generate(messages=request_messages, tools=tool_list)
@@ -409,6 +455,15 @@ class Agent:
                     )
                 )
                 self._trace_event(TraceEventKind.LLM_FAILED, {"call_id": llm_call_id, "step_index": step_index})
+                yield self._runtime_event(
+                    RuntimeEventKind.LLM_FAILED,
+                    step_index=step_index,
+                    payload={
+                        "call_id": llm_call_id,
+                        "step_index": step_index,
+                        "error": f"{type(e).__name__}: {str(e)}",
+                    },
+                )
                 self._trace_step_record(
                     step_id=step_id,
                     step_index=step_index,
@@ -427,7 +482,12 @@ class Agent:
                 )
                 self._trace_event(TraceEventKind.RUN_FAILED, {"reason": "llm_failed"})
                 self._save_checkpoint(step, "failed")
-                return error_msg
+                yield self._runtime_event(
+                    RuntimeEventKind.RUN_FAILED,
+                    step_index=step_index,
+                    payload={"reason": "llm_failed", "final_output": error_msg},
+                )
+                return
 
             # Accumulate API reported token usage
             if response.usage:
@@ -475,6 +535,11 @@ class Agent:
                 )
             )
             self._trace_event(TraceEventKind.LLM_COMPLETED, {"call_id": llm_call_id, "step_index": step_index})
+            yield self._runtime_event(
+                RuntimeEventKind.LLM_COMPLETED,
+                step_index=step_index,
+                payload={"call_id": llm_call_id, "step_index": step_index, "finish_reason": response.finish_reason},
+            )
 
             # Log LLM response
             self.logger.log_response(
@@ -495,10 +560,20 @@ class Agent:
             )
             self.messages.append(assistant_msg)
             self._save_checkpoint(step, "assistant_response")
+            yield self._runtime_event(
+                RuntimeEventKind.ASSISTANT_MESSAGE,
+                step_index=step_index,
+                payload={"text": response.content or ""},
+            )
 
             # Print thinking if present
             if self.show_thinking and response.thinking:
                 self.renderer.thinking(response.thinking)
+                yield self._runtime_event(
+                    RuntimeEventKind.ASSISTANT_THOUGHT,
+                    step_index=step_index,
+                    payload={"text": response.thinking},
+                )
 
             # Print assistant response
             if response.content:
@@ -530,7 +605,12 @@ class Agent:
                     total_steps=step_index,
                 )
                 self._trace_event(TraceEventKind.RUN_COMPLETED, {"steps": step_index})
-                return response.content
+                yield self._runtime_event(
+                    RuntimeEventKind.RUN_COMPLETED,
+                    step_index=step_index,
+                    payload={"steps": step_index, "final_output": response.content},
+                )
+                return
 
             # Check for cancellation before executing tools
             if self._check_cancelled():
@@ -555,7 +635,12 @@ class Agent:
                     total_steps=step,
                 )
                 self._trace_event(TraceEventKind.RUN_CANCELLED, {"step_index": step_index})
-                return cancel_msg
+                yield self._runtime_event(
+                    RuntimeEventKind.RUN_CANCELLED,
+                    step_index=step_index,
+                    payload={"final_output": cancel_msg},
+                )
+                return
 
             # Execute tool calls
             for tool_call in response.tool_calls:
@@ -564,10 +649,46 @@ class Agent:
                 arguments = tool_call.function.arguments
 
                 self.renderer.tool_call(function_name, arguments)
+                yield self._runtime_event(
+                    RuntimeEventKind.TOOL_CALL_STARTED,
+                    step_index=step_index,
+                    payload={
+                        "tool_call_id": tool_call_id,
+                        "tool_name": function_name,
+                        "arguments": arguments,
+                    },
+                )
 
                 result = await self.tool_runtime.execute(function_name, arguments)
 
                 self.renderer.tool_result(result)
+                if result.success:
+                    yield self._runtime_event(
+                        RuntimeEventKind.TOOL_CALL_COMPLETED,
+                        step_index=step_index,
+                        payload={
+                            "tool_call_id": tool_call_id,
+                            "tool_name": function_name,
+                            "success": True,
+                            "content": result.content,
+                        },
+                    )
+                else:
+                    event_kind = (
+                        RuntimeEventKind.TOOL_CALL_BLOCKED
+                        if result.metadata.get("policy_outcome") == "blocked"
+                        else RuntimeEventKind.TOOL_CALL_FAILED
+                    )
+                    yield self._runtime_event(
+                        event_kind,
+                        step_index=step_index,
+                        payload={
+                            "tool_call_id": tool_call_id,
+                            "tool_name": function_name,
+                            "success": False,
+                            "error": result.error,
+                        },
+                    )
 
                 # Add tool result message
                 tool_msg = Message(
@@ -602,7 +723,12 @@ class Agent:
                         total_steps=step,
                     )
                     self._trace_event(TraceEventKind.RUN_CANCELLED, {"step_index": step_index})
-                    return cancel_msg
+                    yield self._runtime_event(
+                        RuntimeEventKind.RUN_CANCELLED,
+                        step_index=step_index,
+                        payload={"final_output": cancel_msg},
+                    )
+                    return
 
             step_elapsed = perf_counter() - step_start_time
             total_elapsed = perf_counter() - run_start_time
@@ -631,7 +757,11 @@ class Agent:
             total_steps=step,
         )
         self._trace_event(TraceEventKind.RUN_MAX_STEPS, {"steps": step})
-        return error_msg
+        yield self._runtime_event(
+            RuntimeEventKind.RUN_MAX_STEPS,
+            payload={"final_output": error_msg},
+        )
+        return
 
     def get_history(self) -> list[Message]:
         """Get message history."""

@@ -15,6 +15,7 @@ from mini_agent.checkpoint import CheckpointStore
 from mini_agent.config import Config
 from mini_agent.observability import RunStatus, TraceEventKind
 from mini_agent.observability import SQLiteTraceStore, StoreTraceRecorder
+from mini_agent.runtime_events import RuntimeEventKind
 from mini_agent.schema import FunctionCall, LLMResponse, Message, TokenUsage, ToolCall
 from mini_agent.tools.base import Tool, ToolResult
 from mini_agent.tools import BashTool, EditTool, ReadTool, WriteTool
@@ -84,6 +85,10 @@ def _silence_agent_renderer(agent: Agent) -> Agent:
     return agent
 
 
+async def _collect_runtime_events(agent: Agent, cancel_event: asyncio.Event | None = None):
+    return [event async for event in agent.run_stream(cancel_event=cancel_event)]
+
+
 def _mock_bash_llm(command: str, run_in_background: bool = False):
     """Create a mock LLM that asks for one bash tool call then finishes."""
 
@@ -111,6 +116,206 @@ def _mock_bash_llm(command: str, run_in_background: bool = False):
         ]
     )
     return client
+
+
+@pytest.mark.asyncio
+async def test_agent_run_stream_emits_completed_events(tmp_path):
+    llm_client = MagicMock(spec=LLMClient)
+    llm_client.generate = AsyncMock(return_value=LLMResponse(content="done", tool_calls=None, finish_reason="stop"))
+    agent = _silence_agent_renderer(
+        Agent(
+            llm_client=llm_client,
+            system_prompt="System",
+            tools=[],
+            workspace_dir=str(tmp_path),
+        )
+    )
+    agent.add_user_message("finish")
+
+    events = await _collect_runtime_events(agent)
+
+    assert [event.kind for event in events] == [
+        RuntimeEventKind.RUN_STARTED,
+        RuntimeEventKind.STEP_STARTED,
+        RuntimeEventKind.LLM_STARTED,
+        RuntimeEventKind.LLM_COMPLETED,
+        RuntimeEventKind.ASSISTANT_MESSAGE,
+        RuntimeEventKind.RUN_COMPLETED,
+    ]
+    assert events[0].payload == {"workspace_dir": str(agent.workspace_dir)}
+    assert events[1].payload["step_index"] == 1
+    assert events[2].payload["message_count"] == 2
+    assert events[3].payload["finish_reason"] == "stop"
+    assert events[4].payload == {"text": "done"}
+    assert events[-1].payload == {"steps": 1, "final_output": "done"}
+
+
+@pytest.mark.asyncio
+async def test_agent_run_returns_final_output_from_run_stream(tmp_path):
+    llm_client = MagicMock(spec=LLMClient)
+    agent = _silence_agent_renderer(
+        Agent(
+            llm_client=llm_client,
+            system_prompt="System",
+            tools=[],
+            workspace_dir=str(tmp_path),
+        )
+    )
+
+    async def fake_run_stream(cancel_event=None):
+        yield MagicMock(kind=RuntimeEventKind.RUN_COMPLETED, payload={"final_output": "stream final"})
+
+    agent.run_stream = fake_run_stream
+
+    assert await agent.run() == "stream final"
+
+
+@pytest.mark.asyncio
+async def test_agent_run_stream_emits_tool_events(tmp_path):
+    llm_client = MagicMock(spec=LLMClient)
+    llm_client.generate = AsyncMock(
+        side_effect=[
+            LLMResponse(
+                content="Need to use a tool",
+                tool_calls=[
+                    ToolCall(
+                        id="call_1",
+                        type="function",
+                        function=FunctionCall(name="dummy_tool", arguments={"value": "sample"}),
+                    )
+                ],
+                finish_reason="tool_calls",
+            ),
+            LLMResponse(content="done", tool_calls=None, finish_reason="stop"),
+        ]
+    )
+    agent = _silence_agent_renderer(
+        Agent(
+            llm_client=llm_client,
+            system_prompt="System",
+            tools=[DummyTool()],
+            workspace_dir=str(tmp_path),
+        )
+    )
+    agent.add_user_message("run dummy tool")
+
+    events = await _collect_runtime_events(agent)
+
+    started = [event for event in events if event.kind is RuntimeEventKind.TOOL_CALL_STARTED]
+    completed = [event for event in events if event.kind is RuntimeEventKind.TOOL_CALL_COMPLETED]
+    assert len(started) == 1
+    assert len(completed) == 1
+    assert started[0].payload == {
+        "tool_call_id": "call_1",
+        "tool_name": "dummy_tool",
+        "arguments": {"value": "sample"},
+    }
+    assert completed[0].payload == {
+        "tool_call_id": "call_1",
+        "tool_name": "dummy_tool",
+        "success": True,
+        "content": "processed sample",
+    }
+    assert events[-1].kind is RuntimeEventKind.RUN_COMPLETED
+    assert events[-1].payload["final_output"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_agent_run_stream_emits_blocked_event_for_policy_blocked_tool(tmp_path):
+    agent = _silence_agent_renderer(
+        Agent(
+            llm_client=_mock_bash_llm("rm -rf ./important"),
+            system_prompt="System",
+            tools=[BashTool(workspace_dir=str(tmp_path))],
+            workspace_dir=str(tmp_path),
+        )
+    )
+    agent.add_user_message("run dangerous command")
+
+    events = await _collect_runtime_events(agent)
+
+    blocked = [event for event in events if event.kind is RuntimeEventKind.TOOL_CALL_BLOCKED]
+    failed = [event for event in events if event.kind is RuntimeEventKind.TOOL_CALL_FAILED]
+    assert len(blocked) == 1
+    assert failed == []
+    assert blocked[0].payload["tool_call_id"] == "call_1"
+    assert blocked[0].payload["tool_name"] == "bash"
+    assert blocked[0].payload["success"] is False
+    assert "Command blocked by security policy" in blocked[0].payload["error"]
+
+
+@pytest.mark.asyncio
+async def test_agent_run_stream_emits_failed_event_on_llm_error(tmp_path):
+    llm_client = MagicMock(spec=LLMClient)
+    llm_client.generate = AsyncMock(side_effect=RuntimeError("provider down"))
+    agent = _silence_agent_renderer(
+        Agent(
+            llm_client=llm_client,
+            system_prompt="System",
+            tools=[],
+            workspace_dir=str(tmp_path),
+        )
+    )
+    agent.add_user_message("fail")
+
+    events = await _collect_runtime_events(agent)
+
+    assert events[-2].kind is RuntimeEventKind.LLM_FAILED
+    assert events[-2].payload["error"] == "RuntimeError: provider down"
+    assert events[-1].kind is RuntimeEventKind.RUN_FAILED
+    assert events[-1].payload["reason"] == "llm_failed"
+    assert "LLM call failed" in events[-1].payload["final_output"]
+
+
+@pytest.mark.asyncio
+async def test_agent_run_stream_emits_cancelled_event(tmp_path):
+    llm_client = MagicMock(spec=LLMClient)
+    agent = _silence_agent_renderer(
+        Agent(
+            llm_client=llm_client,
+            system_prompt="System",
+            tools=[],
+            workspace_dir=str(tmp_path),
+        )
+    )
+    agent.add_user_message("cancel")
+    cancel_event = asyncio.Event()
+    cancel_event.set()
+
+    events = await _collect_runtime_events(agent, cancel_event=cancel_event)
+
+    assert [event.kind for event in events] == [
+        RuntimeEventKind.RUN_STARTED,
+        RuntimeEventKind.RUN_CANCELLED,
+    ]
+    assert events[-1].payload == {"final_output": "Task cancelled by user."}
+
+
+@pytest.mark.asyncio
+async def test_agent_run_stream_emits_max_steps_event(tmp_path):
+    llm_client = MagicMock(spec=LLMClient)
+    llm_client.generate = AsyncMock(
+        return_value=LLMResponse(
+            content="",
+            tool_calls=[ToolCall(id="call-1", type="function", function=FunctionCall(name="missing_tool", arguments={}))],
+            finish_reason="tool_calls",
+        )
+    )
+    agent = _silence_agent_renderer(
+        Agent(
+            llm_client=llm_client,
+            system_prompt="System",
+            tools=[],
+            workspace_dir=str(tmp_path),
+            max_steps=1,
+        )
+    )
+    agent.add_user_message("loop")
+
+    events = await _collect_runtime_events(agent)
+
+    assert events[-1].kind is RuntimeEventKind.RUN_MAX_STEPS
+    assert events[-1].payload == {"final_output": "Task couldn't be completed after 1 steps."}
 
 
 @pytest.mark.asyncio
