@@ -6,16 +6,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .config import Config
-from .llm import LLMClient
-from .subagent import SubagentRunner
-from .tools.base import Tool
-from .tools.bash_tool import BashKillTool, BashOutputTool, BashTool
-from .tools.file_tools import EditTool, ReadTool, WriteTool
-from .tools.note_tool import RecallNoteTool, SessionNoteTool
-from .tools.security import BashSecurityPolicy
-from .tools.skill_tool import create_skill_tools
-from .tools.subagent_tool import SubagentTool
+from ..agents import SubagentRunner
+from ..llm import LLMClient
+from ..settings import Config
+from .base import Tool
+from .bash_tool import BashKillTool, BashOutputTool, BashTool
+from .file_tools import EditTool, GlobTool, GrepTool, ReadTool, WriteTool
+from .note_tool import RecallNoteTool, SessionNoteTool
+from .security import BashSecurityPolicy
+from .skill_tool import create_skill_tools
+from .subagent_tool import SubagentTool
 
 StatusCallback = Callable[[str, str], None]
 
@@ -112,6 +112,8 @@ class ToolRegistry:
         if self.config.tools.enable_file_tools:
             tools.extend(
                 [
+                    GlobTool(workspace_dir=str(workspace_dir)),
+                    GrepTool(workspace_dir=str(workspace_dir)),
                     ReadTool(workspace_dir=str(workspace_dir)),
                     WriteTool(workspace_dir=str(workspace_dir)),
                     EditTool(workspace_dir=str(workspace_dir)),

@@ -20,10 +20,10 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any, Awaitable, Callable
 
-from mini_agent.agent import Agent
-from mini_agent.checkpoint import CheckpointStore
-from mini_agent.config import Config
-from mini_agent.context_budget import count_text_tokens
+from mini_agent.core import Agent
+from mini_agent.persistence import CheckpointStore
+from mini_agent.settings import Config
+from mini_agent.context import count_text_tokens
 from mini_agent.evals import (
     EvalCandidate,
     EvalExecution,
@@ -36,10 +36,10 @@ from mini_agent.evals import (
 )
 from mini_agent.llm import LLMClient
 from mini_agent.observability import SQLiteTraceStore, StoreTraceRecorder, TraceRecorder
-from mini_agent.retry import RetryConfig as RuntimeRetryConfig
+from mini_agent.utils.retry import RetryConfig as RuntimeRetryConfig
 from mini_agent.schema import FunctionCall, LLMResponse, Message, TokenUsage, ToolCall
 from mini_agent.schema import LLMProvider
-from mini_agent.summarizer import is_context_collapse_message, is_context_snip_message, is_harness_summary_message
+from mini_agent.context import is_context_collapse_message, is_context_snip_message, is_harness_summary_message
 from mini_agent.tools import BashTool, EditTool, ReadTool, WriteTool
 from mini_agent.tools.note_tool import RecallNoteTool, SessionNoteTool
 from mini_agent.tools.task_memory_tool import TaskMemoryHook
@@ -89,24 +89,65 @@ class ScriptedLLM:
     def __init__(self, responses: list[ScriptedResponse]):
         self.responses = responses
         self.calls: list[dict[str, Any]] = []
+        self.cursor = 0
+
+    @staticmethod
+    def _available_tool_names(tools: list[Any] | None) -> set[str]:
+        names = {tool.name for tool in tools or [] if hasattr(tool, "name")}
+        for tool in tools or []:
+            if getattr(tool, "name", None) != "get_tool_schema":
+                continue
+            description = getattr(tool, "description", "") or ""
+            for line in str(description).splitlines():
+                line = line.strip()
+                if not line.startswith("- ") or ":" not in line:
+                    continue
+                names.add(line[2:].split(":", 1)[0].strip())
+        return names
 
     async def generate(self, messages: list[Message], tools: list[Any] | None = None) -> LLMResponse:
+        visible_tool_names = [tool.name for tool in tools or []]
+        available_tool_names = self._available_tool_names(tools)
         self.calls.append(
             {
                 "message_count": len(messages),
-                "tool_names": [tool.name for tool in tools or []],
+                "tool_names": visible_tool_names,
                 "last_role": messages[-1].role if messages else None,
             }
         )
-        index = len(self.calls) - 1
-        if index >= len(self.responses):
+        if self.cursor >= len(self.responses):
             return LLMResponse(
                 content="script exhausted",
                 tool_calls=None,
                 finish_reason="stop",
                 usage=TokenUsage(prompt_tokens=10, completion_tokens=2, total_tokens=12),
             )
-        return self.responses[index].to_llm_response(index + 1)
+
+        response = self.responses[self.cursor]
+        if (
+            response.tool_name
+            and response.tool_name not in visible_tool_names
+            and response.tool_name in available_tool_names
+            and "get_tool_schema" in visible_tool_names
+        ):
+            return LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id=f"schema_call_{self.cursor + 1}",
+                        type="function",
+                        function=FunctionCall(
+                            name="get_tool_schema",
+                            arguments={"tool_name": response.tool_name},
+                        ),
+                    )
+                ],
+                finish_reason="tool_calls",
+                usage=TokenUsage(prompt_tokens=5, completion_tokens=1, total_tokens=6),
+            )
+
+        self.cursor += 1
+        return response.to_llm_response(self.cursor)
 
 
 @dataclass
@@ -362,6 +403,110 @@ def _benchmark_suite() -> EvalSuite:
     )
 
 
+def _scripted_response_from_yaml(index: int, data: Any) -> ScriptedResponse:
+    if not isinstance(data, dict):
+        raise ValueError(f"fake response {index} must be a mapping")
+    arguments = data.get("arguments", {})
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        raise ValueError(f"fake response {index} arguments must be a mapping")
+    return ScriptedResponse(
+        content=str(data.get("content") or ""),
+        tool_name=data.get("tool_name"),
+        arguments=dict(arguments),
+        prompt_tokens=int(data.get("prompt_tokens") or 100),
+        completion_tokens=int(data.get("completion_tokens") or 20),
+    )
+
+
+def _seed_message_from_yaml(index: int, data: Any) -> Message:
+    if not isinstance(data, dict):
+        raise ValueError(f"fake seed message {index} must be a mapping")
+    role = data.get("role")
+    content = data.get("content")
+    if not isinstance(role, str) or not isinstance(content, str):
+        raise ValueError(f"fake seed message {index} must define string role and content")
+    return Message(role=role, content=content)
+
+
+def _fake_metadata(task: EvalTask) -> dict[str, Any]:
+    fake = task.metadata.get("fake")
+    if not isinstance(fake, dict):
+        raise ValueError(f"task {task.task_id} metadata.fake must be a mapping for fake harness suites")
+    return fake
+
+
+def _custom_check_from_fake_metadata(task: EvalTask, fake: dict[str, Any]) -> Callable[[Agent, Path, str], dict[str, bool]] | None:
+    checks = fake.get("custom_checks", [])
+    if checks is None:
+        checks = []
+    if not isinstance(checks, list) or not all(isinstance(item, str) for item in checks):
+        raise ValueError(f"task {task.task_id} metadata.fake.custom_checks must be a string list")
+    checkers: dict[str, Callable[[Agent, Path, str], dict[str, bool]]] = {
+        "prompt_compression": _prompt_compression_check,
+        "checkpoint": _checkpoint_check,
+        "task_memory": _task_memory_check,
+    }
+    unknown = [name for name in checks if name not in checkers]
+    if unknown:
+        raise ValueError(f"task {task.task_id} references unknown fake custom checks: {', '.join(unknown)}")
+    if not checks:
+        return None
+
+    def run_checks(agent: Agent, workspace: Path, output: str) -> dict[str, bool]:
+        merged: dict[str, bool] = {}
+        for name in checks:
+            merged.update(checkers[name](agent, workspace, output))
+        return merged
+
+    return run_checks
+
+
+def _benchmark_case_from_task(task: EvalTask) -> BenchmarkCase:
+    fake = _fake_metadata(task)
+    responses_data = fake.get("responses")
+    if not isinstance(responses_data, list) or not responses_data:
+        raise ValueError(f"task {task.task_id} metadata.fake.responses must define at least one response")
+    files = fake.get("files", {})
+    if files is None:
+        files = {}
+    if not isinstance(files, dict) or not all(isinstance(path, str) and isinstance(content, str) for path, content in files.items()):
+        raise ValueError(f"task {task.task_id} metadata.fake.files must be a string mapping")
+
+    seed_data = fake.get("seed_messages", [])
+    if seed_data is None:
+        seed_data = []
+    if not isinstance(seed_data, list):
+        raise ValueError(f"task {task.task_id} metadata.fake.seed_messages must be a list")
+
+    expected_files = {
+        path: expected if isinstance(expected, str) else "\n".join(expected)
+        for path, expected in task.expected_files.items()
+    }
+    return BenchmarkCase(
+        name=task.task_id,
+        description=task.description,
+        task=task.prompt,
+        responses=[_scripted_response_from_yaml(index, item) for index, item in enumerate(responses_data, start=1)],
+        files=dict(files),
+        expect_output_contains=task.expected_output_contains,
+        expect_files=expected_files,
+        expect_tool_messages_contain=task.expected_tool_evidence_contains,
+        expect_completed=task.expected_status == "completed",
+        max_steps=int(fake.get("max_steps") or task.metadata.get("max_steps") or 6),
+        token_limit=int(fake.get("token_limit") or 10000),
+        seed_messages=[_seed_message_from_yaml(index, item) for index, item in enumerate(seed_data, start=1)],
+        enable_checkpoint=bool(fake.get("enable_checkpoint")),
+        enable_task_memory=bool(fake.get("enable_task_memory")),
+        custom_check=_custom_check_from_fake_metadata(task, fake),
+    )
+
+
+def _suite_has_scripted_harness_tasks(suite: EvalSuite) -> bool:
+    return bool(suite.tasks) and all(isinstance(task.metadata.get("fake"), dict) for task in suite.tasks)
+
+
 async def run_case(case: BenchmarkCase, trace_recorder: TraceRecorder | None = None) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix=f"mini-agent-bench-{case.name}-") as tmp:
         workspace = Path(tmp)
@@ -454,9 +599,17 @@ async def run_eval_benchmark(
     db_path: str | Path | None = None,
     trace_db_path: str | Path | None = None,
     eval_db_path: str | Path | None = None,
+    suite: EvalSuite | None = None,
 ) -> EvalRunReport:
-    cases = {case.name: case for case in default_cases()}
-    suite = _benchmark_suite()
+    if suite is None:
+        cases = {case.name: case for case in default_cases()}
+        selected_suite = _benchmark_suite()
+    else:
+        if not _suite_has_scripted_harness_tasks(suite):
+            raise ValueError("fake harness suites require metadata.fake on every task")
+        cases = {task.task_id: _benchmark_case_from_task(task) for task in suite.tasks}
+        selected_suite = suite
+        eval_run_id = f"{suite.suite_id}-{suite.version}"
     candidate = EvalCandidate(candidate_id="scripted-harness", model="scripted", label="Scripted Harness")
     trace_path = trace_db_path or db_path
     eval_path = eval_db_path or db_path
@@ -489,7 +642,7 @@ async def run_eval_benchmark(
             },
         )
 
-    report = with_eval_metrics(await run_eval_suite(eval_run_id, suite, [candidate], run_candidate))
+    report = with_eval_metrics(await run_eval_suite(eval_run_id, selected_suite, [candidate], run_candidate))
     if eval_path is not None:
         EvalSQLiteStore(eval_path).save_report(report)
     return report

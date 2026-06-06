@@ -35,21 +35,21 @@ from acp import (
 from pydantic import field_validator
 from acp.schema import AgentCapabilities, Implementation, McpCapabilities, PermissionOption, ToolCall as ACPToolCall
 
-from mini_agent.agent import Agent
-from mini_agent.config import Config
+from mini_agent.core import Agent
+from mini_agent.settings import Config
 from mini_agent.llm import LLMClient
-from mini_agent.observability import MetadataTraceRecorder, SQLiteTraceStore, StoreTraceRecorder
-from mini_agent.retry import RetryConfig as RetryConfigBase
-from mini_agent.runtime_consumers import (
+from mini_agent.observability import RealTraceExportConsumer, create_real_trace_recorder
+from mini_agent.utils.retry import RetryConfig as RetryConfigBase
+from mini_agent.core import (
     CheckpointRuntimeEventConsumer,
     RuntimeEventConsumer,
     TraceRuntimeEventConsumer,
     consume_runtime_events,
 )
-from mini_agent.runtime_events import RuntimeEvent, RuntimeEventKind
+from mini_agent.core import RuntimeEvent, RuntimeEventKind
 from mini_agent.schema import Message
-from mini_agent.session_factory import AgentSessionFactory
-from mini_agent.tool_registry import ToolRegistry
+from mini_agent.core import AgentSessionFactory
+from mini_agent.tools import ToolRegistry
 from mini_agent.tools.security import CommandSecurityDecision
 
 logger = logging.getLogger(__name__)
@@ -131,10 +131,26 @@ class MiniMaxACPAgent:
 
     async def loadSession(self, params: LoadSessionRequest) -> LoadSessionResponse:
         agent = self._create_agent_for_session(params.sessionId, params.cwd)
-        issues = agent.checkpoint_store.validate_for_workspace(agent.workspace_dir)
-        if issues:
-            raise ValueError("; ".join(issues))
-        agent.restore_messages(agent.checkpoint_store.load_latest_messages())
+        restore_status = agent.checkpoint_store.evaluate_restore(
+            workspace_dir=agent.workspace_dir,
+            current_tools={name: tool.parameters for name, tool in agent.tools.items()},
+        )
+        if restore_status.mode == "restore_rejected":
+            raise ValueError("; ".join(issue.message for issue in restore_status.issues))
+        restored_messages = agent.checkpoint_store.load_latest_messages()
+        restore_context = Message(
+            role="system",
+            content=(
+                "Checkpoint restore state:\n"
+                f"- mode: {restore_status.mode}\n"
+                "- Treat checkpoint messages as restored context, but prefer the latest user request."
+            ),
+        )
+        if restored_messages and restored_messages[0].role == "system":
+            restored_messages = [restored_messages[0], restore_context, *restored_messages[1:]]
+        else:
+            restored_messages = [restore_context, *restored_messages]
+        agent.restore_messages(restored_messages)
         self._sessions[params.sessionId] = SessionState(agent=agent)
         return LoadSessionResponse()
 
@@ -142,13 +158,14 @@ class MiniMaxACPAgent:
         workspace = Path(cwd or self._config.agent.workspace_dir).expanduser()
         if not workspace.is_absolute():
             workspace = workspace.resolve()
-        trace_recorder = MetadataTraceRecorder(
-            StoreTraceRecorder(SQLiteTraceStore(workspace / ".mini_agent" / "traces.sqlite3")),
-            {
-                "source": "acp",
-                "client": "jetbrains-acp",
-                "acp_session_id": session_id,
-            },
+        trace_metadata = {
+            "client": "jetbrains-acp",
+            "acp_session_id": session_id,
+        }
+        trace_recorder = create_real_trace_recorder(
+            workspace,
+            source="acp",
+            metadata=trace_metadata,
         )
         session = self._session_factory.create(
             workspace_dir=workspace,
@@ -193,6 +210,11 @@ class MiniMaxACPAgent:
             [
                 TraceRuntimeEventConsumer(state.agent.trace_recorder),
                 CheckpointRuntimeEventConsumer(state.agent.checkpoint_store),
+                RealTraceExportConsumer(
+                    workspace_dir=state.agent.workspace_dir,
+                    source="acp",
+                    metadata={"client": "jetbrains-acp", "acp_session_id": session_id},
+                ),
                 consumer,
             ],
         )

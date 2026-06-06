@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .context_budget import PromptLayerBudgets, clip_text_to_token_budget, count_text_tokens
+from ..context.budget import PromptLayerBudgets, clip_text_to_token_budget, count_text_tokens
 
 PROJECT_RULE_FILES = ("CLAUDE.md", "AGENTS.md")
 SYSTEM_PROMPT_DYNAMIC_BOUNDARY = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"
@@ -106,7 +106,7 @@ class SystemPromptBuilder:
         )
 
     def _build_memory(self) -> str:
-        from .memory.markdown_store import MarkdownMemoryStore, format_memory_index_lines
+        from ..memory.markdown_store import MarkdownMemoryStore, format_memory_index_lines
 
         memories = MarkdownMemoryStore(self.workspace_dir / ".memory").search(limit=self.max_memories)
         if not memories:
@@ -240,6 +240,7 @@ class SystemPromptBuilder:
             "## Dynamic Context\n\n"
             f"- Current workspace: `{self.workspace_dir}`\n"
             "- All relative paths should be resolved relative to the current workspace.\n"
+            "- Before reading or editing files, use `glob` to find relevant paths and `grep` to search file contents, then call `read_file` only for the specific files or ranges needed.\n"
             f"- Current local time: {self.now.isoformat(timespec='seconds')}"
         )
 

@@ -1,15 +1,60 @@
 """Checkpoint storage for lightweight agent recovery."""
 
 import json
+import hashlib
 from datetime import datetime
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .schema import Message
+from ..schema import Message
 
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+@dataclass(frozen=True)
+class RestoreIssue:
+    category: str
+    message: str
+    path: str | None = None
+
+
+@dataclass(frozen=True)
+class RestoreStatus:
+    mode: str
+    issues: list[RestoreIssue]
+    checkpoint: dict[str, Any] | None = None
+
+
+def _stable_hash(data: Any) -> str:
+    serialized = json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _file_evidence(path: Path) -> dict[str, Any] | None:
+    if not path.exists() or not path.is_file():
+        return None
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    stat = path.stat()
+    return {
+        "size_bytes": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "sha256": digest.hexdigest(),
+    }
+
+
+def _normalize_relative_paths(paths: list[str] | None) -> list[str]:
+    normalized: list[str] = []
+    for path in paths or []:
+        if not isinstance(path, str) or not path.strip():
+            continue
+        normalized.append(Path(path).as_posix())
+    return sorted(set(normalized))
 
 
 class CheckpointStore:
@@ -29,16 +74,46 @@ class CheckpointStore:
         messages: list[Message],
         workspace_dir: str | Path,
         available_tools: list[str],
+        tool_schemas: dict[str, Any] | None = None,
+        disclosed_tool_names: list[str] | None = None,
+        disclosure_order: list[str] | None = None,
+        affected_paths: list[str] | None = None,
+        completed_tool_call_ids: list[str] | None = None,
+        idempotency_keys: list[str] | None = None,
     ) -> dict[str, Any]:
+        workspace = Path(workspace_dir).resolve()
+        tracked_paths = _normalize_relative_paths(affected_paths)
+        files: dict[str, dict[str, Any]] = {}
+        for relative_path in tracked_paths:
+            evidence = _file_evidence(workspace / relative_path)
+            files[relative_path] = evidence or {"missing": True}
+
+        tool_schema_hashes = {
+            name: _stable_hash(schema)
+            for name, schema in (tool_schemas or {}).items()
+            if isinstance(name, str)
+        }
         payload = {
             "version": 1,
             "created_at": _now(),
             "step": step,
             "reason": reason,
-            "workspace_dir": str(Path(workspace_dir).resolve()),
+            "workspace_dir": str(workspace),
             "messages": [message.model_dump(mode="json") for message in messages],
+            "run_state": {
+                "last_completed_step": step if reason in {"tool_result", "completed"} else max(0, step - 1),
+                "last_safe_point": reason if reason in {"tool_result", "completed"} else "conversation_only",
+                "completed_tool_call_ids": sorted(set(completed_tool_call_ids or [])),
+                "idempotency_keys": sorted(set(idempotency_keys or [])),
+            },
+            "workspace_manifest": {
+                "files": files,
+            },
             "tool_state": {
                 "available_tools": available_tools,
+                "tool_schema_hashes": tool_schema_hashes,
+                "disclosed_tool_names": [name for name in (disclosed_tool_names or []) if isinstance(name, str)],
+                "disclosure_order": [name for name in (disclosure_order or []) if isinstance(name, str)],
             },
         }
 
@@ -46,11 +121,15 @@ class CheckpointStore:
         self.history_dir.mkdir(parents=True, exist_ok=True)
 
         serialized = json.dumps(payload, indent=2, ensure_ascii=False)
-        self.latest_file.write_text(serialized, encoding="utf-8")
+        tmp_file = self.latest_file.with_suffix(".tmp")
+        tmp_file.write_text(serialized, encoding="utf-8")
+        tmp_file.replace(self.latest_file)
 
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         history_file = self.history_dir / f"{timestamp}-step{step + 1}-{reason}.json"
-        history_file.write_text(serialized, encoding="utf-8")
+        history_tmp = history_file.with_suffix(".tmp")
+        history_tmp.write_text(serialized, encoding="utf-8")
+        history_tmp.replace(history_file)
         self._trim_history()
         return payload
 
@@ -187,6 +266,86 @@ class CheckpointStore:
             )
 
         return issues
+
+    def evaluate_restore(
+        self,
+        *,
+        workspace_dir: str | Path,
+        current_tools: dict[str, Any] | None = None,
+    ) -> RestoreStatus:
+        data = self.load_latest()
+        if not data:
+            return RestoreStatus(
+                mode="restore_rejected",
+                issues=[RestoreIssue(category="checkpoint_missing", message="Checkpoint file is missing or invalid.")],
+                checkpoint=None,
+            )
+
+        issues = [
+            RestoreIssue(category="checkpoint_validation", message=issue)
+            for issue in self.validate_for_workspace(workspace_dir)
+        ]
+        workspace = Path(workspace_dir).resolve()
+
+        tool_hashes = data.get("tool_state", {}).get("tool_schema_hashes", {})
+        if isinstance(tool_hashes, dict) and current_tools is not None:
+            current_hashes = {
+                name: _stable_hash(schema)
+                for name, schema in current_tools.items()
+                if isinstance(name, str)
+            }
+            for name, expected_hash in tool_hashes.items():
+                if not isinstance(name, str):
+                    continue
+                current_hash = current_hashes.get(name)
+                if current_hash is None:
+                    issues.append(
+                        RestoreIssue(
+                            category="tool_schema_mismatch",
+                            path=name,
+                            message=f"Tool is not available during restore: {name}",
+                        )
+                    )
+                elif current_hash != expected_hash:
+                    issues.append(
+                        RestoreIssue(
+                            category="tool_schema_mismatch",
+                            path=name,
+                            message=f"Tool schema changed since checkpoint: {name}",
+                        )
+                    )
+
+        files = data.get("workspace_manifest", {}).get("files", {})
+        if isinstance(files, dict):
+            for relative_path, expected in files.items():
+                if not isinstance(relative_path, str) or not isinstance(expected, dict):
+                    continue
+                current = _file_evidence(workspace / relative_path)
+                if current is None:
+                    issues.append(
+                        RestoreIssue(
+                            category="workspace_drift",
+                            path=relative_path,
+                            message=f"Tracked file is missing during restore: {relative_path}",
+                        )
+                    )
+                elif expected.get("sha256") != current.get("sha256"):
+                    issues.append(
+                        RestoreIssue(
+                            category="workspace_drift",
+                            path=relative_path,
+                            message=f"Tracked file changed since checkpoint: {relative_path}",
+                        )
+                    )
+
+        if any(issue.category in {"checkpoint_validation", "tool_schema_mismatch"} for issue in issues):
+            mode = "restore_rejected"
+        elif any(issue.category == "workspace_drift" for issue in issues):
+            mode = "dirty_resume"
+        else:
+            reason = str(data.get("reason") or "")
+            mode = "clean_resume" if reason in {"tool_result", "completed"} else "conversation_only_resume"
+        return RestoreStatus(mode=mode, issues=issues, checkpoint=data)
 
     def _trim_history(self) -> None:
         files = sorted(self.history_dir.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True)

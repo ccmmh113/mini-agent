@@ -3,9 +3,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from mini_agent.llm import LLMClient
-from mini_agent.runtime_events import RuntimeEventKind
+from mini_agent.core import RuntimeEventKind
 from mini_agent.schema import FunctionCall, LLMResponse, Message, ToolCall
-from mini_agent.summarizer import CONTEXT_SNIP_MESSAGE_NAME, HARNESS_SUMMARY_MESSAGE_NAME, MessageSummarizer
+from mini_agent.context import CONTEXT_SNIP_MESSAGE_NAME, HARNESS_SUMMARY_MESSAGE_NAME, MessageSummarizer
 
 
 @pytest.mark.asyncio

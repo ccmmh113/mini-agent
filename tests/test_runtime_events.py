@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from mini_agent.runtime_events import RuntimeEvent, RuntimeEventKind, new_runtime_event
+from mini_agent.core import RuntimeEvent, RuntimeEventKind, new_runtime_event
 
 
 def test_runtime_event_serializes_common_fields():

@@ -8,11 +8,48 @@ from pathlib import Path
 import pytest
 
 from mini_agent import LLMClient
-from mini_agent.agent import Agent
-from mini_agent.config import Config
+from mini_agent.core import Agent
+from mini_agent.settings import Config
 from mini_agent.tools import BashTool, EditTool, ReadTool, WriteTool
 from mini_agent.tools.mcp_loader import load_mcp_tools_async
 from mini_agent.tools.note_tool import RecallNoteTool, SessionNoteTool
+
+
+def _skip_if_runtime_unavailable(result: str) -> None:
+    lowered = result.lower()
+    runtime_unavailable_markers = (
+        "error code: 402",
+        "error code: 403",
+        "余额不足",
+        "insufficient balance",
+        "quota exceeded",
+        "rate limit",
+    )
+    if any(marker in lowered for marker in runtime_unavailable_markers):
+        pytest.skip(f"runtime unavailable for live integration test: {result}")
+
+
+def test_skip_if_runtime_unavailable_skips_on_balance_error():
+    with pytest.raises(pytest.skip.Exception, match="runtime unavailable"):
+        _skip_if_runtime_unavailable(
+            "LLM call failed after 4 retries\n"
+            "Last error: Error code: 403 - {'error': '余额不足，请访问https://right.codes查看详情'}"
+        )
+
+
+def _load_runtime_config_or_skip() -> Config:
+    """Load the active runtime config used by the application, or skip."""
+
+    config_path = Config.get_default_config_path()
+    if not config_path.exists():
+        pytest.skip(f"runtime config not found: {config_path}")
+
+    try:
+        return Config.from_yaml(config_path)
+    except ValueError as exc:
+        if "api_key" in str(exc):
+            pytest.skip(f"usable api_key not configured in {config_path}")
+        raise
 
 
 @pytest.mark.asyncio
@@ -27,15 +64,7 @@ async def test_basic_agent_usage():
     print("=" * 80)
 
     # Load configuration
-    config_path = Path("mini_agent/config/config.yaml")
-    if not config_path.exists():
-        pytest.skip("config.yaml not found")
-
-    config = Config.from_yaml(config_path)
-
-    # Check API key
-    if not config.llm.api_key or config.llm.api_key == "YOUR_MINIMAX_API_KEY_HERE":
-        pytest.skip("API key not configured")
+    config = _load_runtime_config_or_skip()
 
     # Use temporary workspace
     with tempfile.TemporaryDirectory() as workspace_dir:
@@ -110,6 +139,8 @@ async def test_basic_agent_usage():
         print(f"Result: {result}")
         print("=" * 80)
 
+        _skip_if_runtime_unavailable(result)
+
         # Verify the file was created or task completed
         hello_file = Path(workspace_dir) / "hello.py"
         assert hello_file.exists() or "complete" in result.lower(), (
@@ -131,15 +162,7 @@ async def test_session_memory_demo():
     print("=" * 80)
 
     # Load config
-    config_path = Path("mini_agent/config/config.yaml")
-    if not config_path.exists():
-        pytest.skip("config.yaml not found")
-
-    config = Config.from_yaml(config_path)
-
-    # Check API key
-    if not config.llm.api_key or config.llm.api_key == "YOUR_MINIMAX_API_KEY_HERE":
-        pytest.skip("API key not configured")
+    config = _load_runtime_config_or_skip()
 
     # Use temporary workspace
     with tempfile.TemporaryDirectory() as workspace_dir:
@@ -197,6 +220,8 @@ You have record_note and recall_notes tools:
         print(f"Agent completed: {result1[:200]}...")
         print("=" * 80)
 
+        _skip_if_runtime_unavailable(result1)
+
         # Check if notes were recorded
         if memory_file.exists():
             notes = json.loads(memory_file.read_text())
@@ -233,6 +258,8 @@ You have record_note and recall_notes tools:
         print("\n" + "=" * 80)
         print(f"Agent response: {result2}")
         print("=" * 80)
+
+        _skip_if_runtime_unavailable(result2)
 
         print("\n✅ Session Note Tool test completed!")
         print("\nKey Points Verified:")

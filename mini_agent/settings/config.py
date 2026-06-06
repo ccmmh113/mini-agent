@@ -3,13 +3,14 @@
 Provides unified configuration loading and management functionality
 """
 
+import os
 from pathlib import Path
 
 import yaml
 from pydantic import BaseModel, Field
 
-from .context_budget import PromptLayerBudgets
-from .schema import TokenPricing
+from ..context import PromptLayerBudgets
+from ..schema import TokenPricing
 
 
 class RetryConfig(BaseModel):
@@ -130,13 +131,13 @@ class Config(BaseModel):
     subagent: SubagentConfig = Field(default_factory=SubagentConfig)
 
     @classmethod
-    def load(cls) -> "Config":
+    def load(cls, config_path: str | Path | None = None) -> "Config":
         """Load configuration from the default search path."""
-        config_path = cls.get_default_config_path()
+        config_path = Path(config_path).expanduser() if config_path is not None else cls.get_default_config_path()
         if not config_path.exists():
             raise FileNotFoundError(
-                "Configuration file not found. Create config.yaml in mini_agent/config/ "
-                "or ~/.mini-agent/config/."
+                "Configuration file not found. Create a model config in configs/deepseek.yaml, "
+                "set MINI_AGENT_CONFIG, or pass --config."
             )
         return cls.from_yaml(config_path)
 
@@ -320,11 +321,39 @@ class Config(BaseModel):
         """Get the default config file path with priority search
 
         Returns:
-            Path to config.yaml (prioritizes: dev config/ > user config/ > package config/)
+            Path to the runtime model config. Priority is MINI_AGENT_CONFIG,
+            configs/deepseek.yaml, then legacy config.yaml locations.
         """
-        config_path = cls.find_config_file("config.yaml")
-        if config_path:
-            return config_path
+        env_config = os.environ.get("MINI_AGENT_CONFIG")
+        candidates = []
+        if env_config:
+            candidates.append(Path(env_config).expanduser())
+        candidates.extend(
+            [
+                Path.cwd() / "configs" / "deepseek.yaml",
+                Path.cwd() / "mini_agent" / "config" / "config.yaml",
+                Path.home() / ".mini-agent" / "config" / "config.yaml",
+                cls.get_package_dir() / "config" / "config.yaml",
+            ]
+        )
+        existing = [path for path in candidates if path.exists()]
+        for path in existing:
+            if cls._has_usable_api_key(path):
+                return path
+        if existing:
+            return existing[0]
 
         # Fallback to package config directory for error message purposes
         return cls.get_package_dir() / "config" / "config.yaml"
+
+    @staticmethod
+    def _has_usable_api_key(config_path: Path) -> bool:
+        try:
+            with open(config_path, encoding="utf-8") as f:
+                data = yaml.safe_load(f)
+        except (OSError, yaml.YAMLError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        api_key = data.get("api_key")
+        return bool(api_key) and api_key not in {"YOUR_API_KEY_HERE", "YOUR_MINIMAX_API_KEY_HERE"}

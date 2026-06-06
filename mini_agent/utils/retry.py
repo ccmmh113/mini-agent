@@ -8,12 +8,29 @@ Features:
 - Supports specifying retryable exception types
 - Detailed logging
 - Fully decoupled, non-invasive to business code
+- Integrates with custom exception hierarchy
+- Jitter support for distributed systems
 """
 
 import asyncio
 import functools
 import logging
+import random
 from typing import Any, Callable, Type, TypeVar
+
+try:
+    from .exceptions import (
+        is_retryable_error,
+        get_retry_delay,
+        LLMRateLimitError,
+        LLMConnectionError,
+        LLMTimeoutError,
+        ToolTimeoutError,
+      NetworkError,
+    )
+    EXCEPTIONS_AVAILABLE = True
+except ImportError:
+    EXCEPTIONS_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
 

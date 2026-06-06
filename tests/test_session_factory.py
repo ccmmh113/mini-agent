@@ -1,8 +1,8 @@
 from pathlib import Path
 
-from mini_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+from mini_agent.settings import AgentConfig, Config, LLMConfig, ToolsConfig
 from mini_agent.schema import LLMResponse
-from mini_agent.session_factory import AgentSessionFactory
+from mini_agent.core import AgentSessionFactory
 from mini_agent.tools.base import Tool, ToolResult
 
 

@@ -6,11 +6,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .config import SubagentConfig
-from .context_budget import PromptLayerBudgets
-from .llm import LLMClient
-from .schema import TokenCost, TokenPricing
-from .tools.base import Tool
+from ..context import PromptLayerBudgets
+from ..llm import LLMClient
+from ..schema import TokenCost, TokenPricing
+from ..settings import SubagentConfig
+from ..tools.base import Tool
 
 
 DEFAULT_SUBAGENT_SYSTEM_PROMPT = """你是 Mini-Agent 的子代理，负责完成父 Agent 委派的局部任务。
@@ -92,7 +92,7 @@ class SubagentRunner:
     async def run(self, description: str, prompt: str) -> SubagentResult:
         """Execute a delegated task in an isolated child Agent."""
 
-        from .agent import Agent
+        from ..core import Agent
 
         child_tools = self._select_tools()
         child_agent = Agent(

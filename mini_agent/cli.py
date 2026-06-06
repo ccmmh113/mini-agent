@@ -14,7 +14,6 @@ import argparse
 import asyncio
 import hashlib
 import platform
-import shutil
 import subprocess
 import sys
 import threading
@@ -30,11 +29,12 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.styles import Style
 
 from mini_agent import LLMClient
-from mini_agent.agent import Agent
-from mini_agent.checkpoint import CheckpointStore
-from mini_agent.config import Config
+from mini_agent.core import Agent
+from mini_agent.persistence import CheckpointStore
+from mini_agent.settings import Config
 from mini_agent.memory.markdown_store import MarkdownMemoryStore
-from mini_agent.runtime_consumers import (
+from mini_agent.observability import RealTraceExportConsumer, create_real_trace_recorder
+from mini_agent.core import (
     CheckpointRuntimeEventConsumer,
     ConsoleRuntimeEventConsumer,
     FinalOutputConsumer,
@@ -42,9 +42,9 @@ from mini_agent.runtime_consumers import (
     consume_runtime_events,
     suppress_agent_renderers,
 )
-from mini_agent.schema import LLMProvider
-from mini_agent.session_factory import AgentSessionFactory
-from mini_agent.tool_registry import ToolRegistry
+from mini_agent.schema import LLMProvider, Message
+from mini_agent.core import AgentSessionFactory
+from mini_agent.tools import ToolRegistry
 from mini_agent.tools.base import Tool
 from mini_agent.tools.security import CommandSecurityDecision
 from mini_agent.tools.task_memory_tool import (
@@ -54,113 +54,50 @@ from mini_agent.tools.task_memory_tool import (
     format_task_memory,
     verify_task_artifacts,
 )
-from mini_agent.utils import calculate_display_width, pad_to_width, truncate_with_ellipsis
+from mini_agent.ui.components import Panel, color_text, dim_text, key_label, print_rule as _ui_print_rule
+from mini_agent.ui.renderers import LogRenderer, MemoryRenderer, StatsRenderer
+from mini_agent.ui.theme import get_theme
+
+def _c():
+    colors = get_theme().colors
+    assert colors is not None
+    return colors
 
 
-# ANSI color codes
-class Colors:
-    """Terminal color definitions"""
-
-    RESET = "\033[0m"
-    BOLD = "\033[1m"
-    DIM = "\033[2m"
-
-    # Foreground colors
-    BLACK = "\033[30m"
-    RED = "\033[31m"
-    GREEN = "\033[32m"
-    YELLOW = "\033[33m"
-    BLUE = "\033[34m"
-    MAGENTA = "\033[35m"
-    CYAN = "\033[36m"
-    WHITE = "\033[37m"
-
-    # Bright colors
-    BRIGHT_BLACK = "\033[90m"
-    BRIGHT_RED = "\033[91m"
-    BRIGHT_GREEN = "\033[92m"
-    BRIGHT_YELLOW = "\033[93m"
-    BRIGHT_BLUE = "\033[94m"
-    BRIGHT_MAGENTA = "\033[95m"
-    BRIGHT_CYAN = "\033[96m"
-    BRIGHT_WHITE = "\033[97m"
-
-    # Background colors
-    BG_RED = "\033[41m"
-    BG_GREEN = "\033[42m"
-    BG_YELLOW = "\033[43m"
-    BG_BLUE = "\033[44m"
+def _panel(title: str, lines: Sequence[str], *, style: str = "info", accent: str | None = None) -> None:
+    if accent is not None:
+        colors = _c()
+        style = {
+            colors.success: "success",
+            colors.warning: "warning",
+            colors.error: "error",
+            colors.info: "info",
+            colors.accent: "accent",
+            colors.primary: "info",
+        }.get(accent, style)
+    Panel(title, style=style).add_lines(lines).print()
 
 
-DEFAULT_PANEL_WIDTH = 76
-MAX_PANEL_WIDTH = 96
+def _color(text: object, value: str) -> str:
+    return color_text(text, value)
 
 
-def terminal_panel_width() -> int:
-    """Return a comfortable panel width for the current terminal."""
-
-    columns = shutil.get_terminal_size((DEFAULT_PANEL_WIDTH, 20)).columns
-    return max(64, min(MAX_PANEL_WIDTH, columns - 4))
+def _dim(text: object) -> str:
+    return dim_text(text)
 
 
-def color(text: object, value: str) -> str:
-    """Wrap text in a terminal color."""
-
-    return f"{value}{text}{Colors.RESET}"
+def _label(text: str, width: int = 16) -> str:
+    return key_label(text, width)
 
 
-def dim(text: object) -> str:
-    return color(text, Colors.DIM)
+def _status_badge(text: str, style: str = "success") -> str:
+    if style.startswith("\033["):
+        return color_text(text, style)
+    return color_text(text, get_theme().style_color(style))
 
 
-def label(text: str, width: int = 16) -> str:
-    return f"{Colors.DIM}{pad_to_width(text, width)}{Colors.RESET}"
-
-
-def status_badge(text: str, color_value: str = Colors.BRIGHT_GREEN) -> str:
-    return f"{color_value}{text}{Colors.RESET}"
-
-
-def print_panel(
-    title: str,
-    lines: Sequence[str],
-    *,
-    accent: str = Colors.BRIGHT_CYAN,
-    width: int | None = None,
-) -> None:
-    """Print a compact terminal panel with CJK/emoji-aware padding."""
-
-    panel_width = width or terminal_panel_width()
-    inner_width = panel_width
-    title_text = f" {title} "
-    title_width = calculate_display_width(title_text)
-    right_rule = max(1, inner_width - title_width)
-
-    print(f"\n{accent}╭{title_text}{'─' * right_rule}╮{Colors.RESET}")
-    for raw_line in lines:
-        line = truncate_with_ellipsis(raw_line, inner_width - 2)
-        padding = max(0, inner_width - 2 - calculate_display_width(line))
-        print(f"{accent}│{Colors.RESET} {line}{' ' * padding} {accent}│{Colors.RESET}")
-    print(f"{accent}╰{'─' * inner_width}╯{Colors.RESET}\n")
-
-
-def print_rule(width: int | None = None) -> None:
-    print(f"{Colors.DIM}{'─' * (width or terminal_panel_width())}{Colors.RESET}")
-
-
-def format_duration(started_at: datetime) -> str:
-    duration = datetime.now() - started_at
-    hours, remainder = divmod(int(duration.total_seconds()), 3600)
-    minutes, seconds = divmod(remainder, 60)
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
-
-
-def format_size(size: int) -> str:
-    if size < 1024:
-        return f"{size:,} B"
-    if size < 1024 * 1024:
-        return f"{size / 1024:.1f} KB"
-    return f"{size / 1024 / 1024:.1f} MB"
+def _print_rule() -> None:
+    _ui_print_rule()
 
 
 def configure_output_encoding() -> None:
@@ -192,51 +129,7 @@ def show_log_directory(open_file_manager: bool = True) -> None:
         open_file_manager: Whether to open the system file manager
     """
     log_dir = get_log_directory()
-
-    if not log_dir.exists() or not log_dir.is_dir():
-        print_panel(
-            "日志目录",
-            [
-                f"{label('路径')} {log_dir}",
-                f"{label('状态')} {status_badge('不存在', Colors.BRIGHT_RED)}",
-            ],
-            accent=Colors.BRIGHT_RED,
-        )
-        return
-
-    log_files = list(log_dir.glob("*.log"))
-
-    if not log_files:
-        print_panel(
-            "日志目录",
-            [
-                f"{label('路径')} {log_dir}",
-                f"{label('状态')} {status_badge('暂无日志', Colors.BRIGHT_YELLOW)}",
-            ],
-            accent=Colors.BRIGHT_YELLOW,
-        )
-        return
-
-    # Sort by modification time (newest first)
-    log_files.sort(key=lambda x: x.stat().st_mtime, reverse=True)
-
-    lines = [
-        f"{label('路径')} {log_dir}",
-        f"{label('最近文件')} {len(log_files)} 个日志文件，按更新时间排序",
-        "",
-    ]
-    for i, log_file in enumerate(log_files[:10], 1):
-        mtime = datetime.fromtimestamp(log_file.stat().st_mtime)
-        size = log_file.stat().st_size
-        lines.append(
-            f"{Colors.BRIGHT_GREEN}{i:2d}.{Colors.RESET} "
-            f"{Colors.BRIGHT_WHITE}{log_file.name}{Colors.RESET} "
-            f"{dim(mtime.strftime('%Y-%m-%d %H:%M:%S'))} {dim(format_size(size))}"
-        )
-
-    if len(log_files) > 10:
-        lines.append(dim(f"... 还有 {len(log_files) - 10} 个文件"))
-    print_panel("日志目录", lines, accent=Colors.BRIGHT_CYAN)
+    LogRenderer().render_log_directory(log_dir)
 
     # Open file manager
     if open_file_manager:
@@ -257,9 +150,9 @@ def _open_directory_in_file_manager(directory: Path) -> None:
         elif system == "Linux":
             subprocess.run(["xdg-open", str(directory)], check=False)
     except FileNotFoundError:
-        print(f"{Colors.YELLOW}Could not open file manager. Please navigate manually.{Colors.RESET}")
+        print(f"{_c().yellow}Could not open file manager. Please navigate manually.{_c().text}")
     except Exception as e:
-        print(f"{Colors.YELLOW}Error opening file manager: {e}{Colors.RESET}")
+        print(f"{_c().yellow}Error opening file manager: {e}{_c().text}")
 
 
 def read_log_file(filename: str) -> None:
@@ -272,123 +165,77 @@ def read_log_file(filename: str) -> None:
     log_file = log_dir / filename
 
     if not log_file.exists() or not log_file.is_file():
-        print_panel("读取日志", [f"{label('文件')} {log_file}", f"{label('状态')} 未找到"], accent=Colors.BRIGHT_RED)
+        LogRenderer().render_log_file_missing(log_file)
         return
 
-    print_panel("读取日志", [f"{label('文件')} {log_file}", f"{label('状态')} 开始输出"], accent=Colors.BRIGHT_CYAN)
+    renderer = LogRenderer()
+    renderer.render_log_file_start(log_file)
 
     try:
         with open(log_file, "r", encoding="utf-8") as f:
             content = f.read()
-        print(content)
-        print_panel("读取日志", [f"{label('状态')} 已到达文件末尾"], accent=Colors.BRIGHT_GREEN)
+        renderer.print_content(content)
+        renderer.render_log_file_end()
     except Exception as e:
-        print_panel("读取日志", [f"{label('错误')} {e}"], accent=Colors.BRIGHT_RED)
+        renderer.render_log_file_error(e)
 
 
 def print_banner():
     """Print welcome banner with proper alignment"""
-    print_panel(
+    _panel(
         "Mini Agent",
         [
-            f"{Colors.BOLD}{Colors.BRIGHT_CYAN}本地 Agent Harness · CLI 工作台{Colors.RESET}",
-            f"{dim('输入任务直接执行；输入 /help 查看命令；Esc 可中断正在运行的 Agent。')}",
+            f"{_c().bold}{_c().primary}本地 Agent Harness · CLI 工作台{_c().text}",
+            f"{_dim('输入任务直接执行；输入 /help 查看命令；Esc 可中断正在运行的 Agent。')}",
         ],
-        accent=Colors.BRIGHT_CYAN,
+        accent=_c().primary,
     )
 
 
 def print_help():
     """Print help information"""
-    print_panel(
+    _panel(
         "命令",
         [
-            f"{status_badge('/help', Colors.BRIGHT_GREEN)}              显示帮助",
-            f"{status_badge('/clear', Colors.BRIGHT_GREEN)}             清空当前会话历史，保留 system prompt",
-            f"{status_badge('/history', Colors.BRIGHT_GREEN)}           查看当前会话消息数量",
-            f"{status_badge('/resume', Colors.BRIGHT_GREEN)}            从最新 checkpoint 恢复上下文",
-            f"{status_badge('/task', Colors.BRIGHT_GREEN)}              查看当前任务记忆与产物校验",
-            f"{status_badge('/memory', Colors.BRIGHT_GREEN)}            查看长期记忆状态",
-            f"{status_badge('/memory review', Colors.BRIGHT_GREEN)}     浏览长期记忆文件",
-            f"{status_badge('/memory delete <name>', Colors.BRIGHT_GREEN)} 删除长期记忆文件",
-            f"{status_badge('/stats', Colors.BRIGHT_GREEN)}             查看消息、token、cache、成本统计",
-            f"{status_badge('/log', Colors.BRIGHT_GREEN)}               查看日志目录",
-            f"{status_badge('/log <file>', Colors.BRIGHT_GREEN)}        读取指定日志",
-            f"{status_badge('/exit', Colors.BRIGHT_GREEN)}              退出程序，也可用 exit/quit/q",
+            f"{_status_badge('/help', _c().success)}              显示帮助",
+            f"{_status_badge('/clear', _c().success)}             清空当前会话历史，保留 system prompt",
+            f"{_status_badge('/history', _c().success)}           查看当前会话消息数量",
+            f"{_status_badge('/resume', _c().success)}            从最新 checkpoint 恢复上下文",
+            f"{_status_badge('/task', _c().success)}              查看当前任务记忆与产物校验",
+            f"{_status_badge('/memory', _c().success)}            查看长期记忆状态",
+            f"{_status_badge('/memory review', _c().success)}     浏览长期记忆文件",
+            f"{_status_badge('/memory delete <name>', _c().success)} 删除长期记忆文件",
+            f"{_status_badge('/stats', _c().success)}             查看消息、token、cache、成本统计",
+            f"{_status_badge('/log', _c().success)}               查看日志目录",
+            f"{_status_badge('/log <file>', _c().success)}        读取指定日志",
+            f"{_status_badge('/exit', _c().success)}              退出程序，也可用 exit/quit/q",
         ],
-        accent=Colors.BRIGHT_YELLOW,
+        accent=_c().warning,
     )
-    print_panel(
+    _panel(
         "快捷键",
         [
-            f"{status_badge('Esc', Colors.BRIGHT_CYAN)}       中断当前 Agent 执行",
-            f"{status_badge('Ctrl+C', Colors.BRIGHT_CYAN)}    退出程序",
-            f"{status_badge('Ctrl+U', Colors.BRIGHT_CYAN)}    清空当前输入行",
-            f"{status_badge('Ctrl+L', Colors.BRIGHT_CYAN)}    清屏",
-            f"{status_badge('Ctrl+J', Colors.BRIGHT_CYAN)}    输入换行",
-            f"{status_badge('Tab', Colors.BRIGHT_CYAN)}       命令补全",
-            f"{status_badge('↑/↓', Colors.BRIGHT_CYAN)}       浏览历史输入",
-            f"{status_badge('→', Colors.BRIGHT_CYAN)}         接受自动建议",
+            f"{_status_badge('Esc', _c().primary)}       中断当前 Agent 执行",
+            f"{_status_badge('Ctrl+C', _c().primary)}    退出程序",
+            f"{_status_badge('Ctrl+U', _c().primary)}    清空当前输入行",
+            f"{_status_badge('Ctrl+L', _c().primary)}    清屏",
+            f"{_status_badge('Ctrl+J', _c().primary)}    输入换行",
+            f"{_status_badge('Tab', _c().primary)}       命令补全",
+            f"{_status_badge('↑/↓', _c().primary)}       浏览历史输入",
+            f"{_status_badge('→', _c().primary)}         接受自动建议",
         ],
-        accent=Colors.BRIGHT_CYAN,
+        accent=_c().primary,
     )
 
 
 def print_session_info(agent: Agent, workspace_dir: Path, model: str):
     """Print session information with proper alignment"""
-    tool_name_list = list(agent.tools.keys()) if isinstance(agent.tools, dict) else [tool.name for tool in agent.tools]
-    tool_names = ", ".join(tool_name_list[:8])
-    if len(tool_name_list) > 8:
-        tool_names += f", +{len(tool_name_list) - 8}"
-    print_panel(
-        "当前会话",
-        [
-            f"{label('模型')} {Colors.BRIGHT_WHITE}{model}{Colors.RESET}",
-            f"{label('工作区')} {workspace_dir}",
-            f"{label('消息')} {len(agent.messages)} 条",
-            f"{label('工具')} {len(tool_name_list)} 个 {dim(tool_names)}",
-            "",
-            f"{dim('提示：输入 /help 查看命令，输入 /exit 退出。')}",
-        ],
-        accent=Colors.BRIGHT_BLUE,
-    )
+    StatsRenderer().render_session_info(agent, workspace_dir, model)
 
 
 def print_stats(agent: Agent, session_start: datetime):
     """Print session statistics"""
-    # Count different types of messages
-    user_msgs = sum(1 for m in agent.messages if m.role == "user")
-    assistant_msgs = sum(1 for m in agent.messages if m.role == "assistant")
-    tool_msgs = sum(1 for m in agent.messages if m.role == "tool")
-
-    lines = [
-        f"{label('运行时长')} {format_duration(session_start)}",
-        f"{label('消息')} 总计 {len(agent.messages)} 条 "
-        f"{dim(f'user={user_msgs}, assistant={assistant_msgs}, tool={tool_msgs}')}",
-        f"{label('可用工具')} {len(agent.tools)} 个",
-    ]
-    if agent.cumulative_total_tokens > 0:
-        lines.append(
-            f"{label('Token')} {Colors.BRIGHT_MAGENTA}{agent.cumulative_total_tokens:,}{Colors.RESET} "
-            f"{dim(f'prompt={agent.cumulative_prompt_tokens:,}, completion={agent.cumulative_completion_tokens:,}')}"
-        )
-        if agent.cumulative_cached_tokens or agent.cumulative_cache_write_tokens:
-            lines.append(
-                f"{label('Cache')} read={agent.cumulative_cached_tokens:,}, "
-                f"write={agent.cumulative_cache_write_tokens:,}"
-            )
-        if agent.cumulative_token_cost.total_cost > 0:
-            cost = agent.cumulative_token_cost
-            lines.append(
-                f"{label('成本估算')} {Colors.BRIGHT_MAGENTA}{cost.total_cost:.6f} {cost.currency}{Colors.RESET}"
-            )
-            lines.append(
-                f"{label('成本明细')} "
-                f"{dim(f'input={cost.input_cost:.6f}, output={cost.output_cost:.6f}, cache_read={cost.cache_read_cost:.6f}, cache_write={cost.cache_write_cost:.6f}')}"
-            )
-    else:
-        lines.append(f"{label('Token')} 尚未产生 API token 统计")
-    print_panel("会话统计", lines, accent=Colors.BRIGHT_MAGENTA)
+    StatsRenderer().render_stats(agent, session_start)
 
 
 def print_current_task(workspace_dir: Path) -> None:
@@ -398,20 +245,11 @@ def print_current_task(workspace_dir: Path) -> None:
     store = TaskMemoryStore(str(memory_file))
     data = store.load()
     artifact_verification = verify_task_artifacts(data, workspace_dir)
-    print_panel("任务进度", [f"{label('工作记忆')} {memory_file}"], accent=Colors.BRIGHT_CYAN)
+    memory_renderer = MemoryRenderer()
+    memory_renderer.render_task_header(memory_file)
     print(format_task_memory(data, artifact_verification=artifact_verification))
     if artifact_verification["total"]:
-        print_panel(
-            "产物校验",
-            [
-                f"{label('matched')} {artifact_verification['matched']}",
-                f"{label('changed')} {artifact_verification['changed']}",
-                f"{label('missing')} {artifact_verification['missing']}",
-                f"{label('outside')} {artifact_verification['outside_workspace']}",
-                f"{label('not verified')} {artifact_verification['not_verifiable']}",
-            ],
-            accent=Colors.BRIGHT_YELLOW,
-        )
+        memory_renderer.render_artifact_verification(artifact_verification)
 
 
 def print_memory_status(workspace_dir: Path) -> None:
@@ -422,18 +260,7 @@ def print_memory_status(workspace_dir: Path) -> None:
     memories = MarkdownMemoryStore(memory_dir).load()
     episodes = EpisodeMemoryStore(str(episode_file)).load().get("episodes", [])
 
-    by_type: dict[str, int] = {}
-    for memory in memories:
-        by_type[memory.type] = by_type.get(memory.type, 0) + 1
-
-    lines = [
-        f"{label('长期记忆')} {len(memories)} 条",
-        f"{label('记忆目录')} {memory_dir}",
-        f"{label('Episodes')} {len(episodes)} 条可复盘记录",
-    ]
-    if by_type:
-        lines.append(f"{label('类型')} {', '.join(f'{key}={value}' for key, value in sorted(by_type.items()))}")
-    print_panel("长期记忆", lines, accent=Colors.BRIGHT_CYAN)
+    MemoryRenderer().render_memory_status(workspace_dir=workspace_dir, memories=memories, episodes=episodes)
 
 
 def build_memory_review_rows(workspace_dir: Path, limit: int = 20) -> list[dict[str, object]]:
@@ -459,57 +286,63 @@ def print_memory_review(workspace_dir: Path, limit: int = 20) -> None:
     """Print lightweight long-term memory documents."""
 
     rows = build_memory_review_rows(workspace_dir, limit=limit)
-    if not rows:
-        print_panel("记忆浏览", ["暂无长期记忆文件。"], accent=Colors.BRIGHT_YELLOW)
-        return
-
-    lines = []
-    for index, row in enumerate(rows, 1):
-        updated = row["updated_at"] or "unknown"
-        memory_type = row["type"]
-        lines.append(
-            f"{Colors.BRIGHT_GREEN}{index:2d}.{Colors.RESET} "
-            f"{Colors.BRIGHT_WHITE}{row['name']}{Colors.RESET} "
-            f"{dim(f'[{memory_type}] updated={updated}')}"
-        )
-        if row["description"]:
-            lines.append(f"    {row['description']}")
-        lines.append(f"    {dim(row['path'])}")
-    print_panel("记忆浏览", lines, accent=Colors.BRIGHT_CYAN)
+    MemoryRenderer().render_memory_review(rows)
 
 
 def delete_memory(workspace_dir: Path, memory_id: str) -> None:
     """Delete a lightweight long-term memory document by file stem."""
 
     deleted = MarkdownMemoryStore(workspace_dir / ".memory").delete(memory_id)
-    if deleted:
-        print_panel("长期记忆", [f"{label('已删除')} {memory_id}"], accent=Colors.BRIGHT_GREEN)
-    else:
-        print_panel("长期记忆", [f"{label('未找到')} {memory_id}"], accent=Colors.BRIGHT_YELLOW)
+    MemoryRenderer().render_delete_memory(memory_id, deleted)
 
 
 def print_resume_checkpoint_summary(summary: str) -> None:
     """Print the latest checkpoint summary."""
-    print_panel("Checkpoint", [dim(line) for line in summary.splitlines()], accent=Colors.BRIGHT_YELLOW)
+    _panel("Checkpoint", [_dim(line) for line in summary.splitlines()], accent=_c().warning)
 
 
 def print_checkpoint_validation(issues: list[str]) -> None:
     """Print checkpoint validation warnings."""
     if not issues:
-        print_panel("Checkpoint 校验", [f"{label('状态')} {status_badge('通过', Colors.BRIGHT_GREEN)}"], accent=Colors.BRIGHT_GREEN)
+        _panel("Checkpoint 校验", [f"{_label('状态')} {_status_badge('通过', _c().success)}"], accent=_c().success)
         return
-    print_panel("Checkpoint 校验", [dim(f"- {issue}") for issue in issues], accent=Colors.BRIGHT_YELLOW)
+    _panel("Checkpoint 校验", [_dim(f"- {issue}") for issue in issues], accent=_c().warning)
+
+
+def _agent_tool_schemas(agent: Agent) -> dict[str, object]:
+    return {name: tool.parameters for name, tool in agent.tools.items()}
+
+
+def _restore_context_message(mode: str, issues: list[object]) -> Message:
+    lines = [
+        "Checkpoint restore state:",
+        f"- mode: {mode}",
+        "- Treat checkpoint messages as restored context, but prefer the latest user request.",
+    ]
+    for issue in issues[:10]:
+        category = getattr(issue, "category", "unknown")
+        path = getattr(issue, "path", None)
+        message = getattr(issue, "message", "")
+        location = f" path={path}" if path else ""
+        lines.append(f"- issue: {category}{location} {message}".strip())
+    return Message(role="system", content="\n".join(lines))
+
+
+def _with_restore_context(messages: list[Message], context_message: Message) -> list[Message]:
+    if messages and messages[0].role == "system":
+        return [messages[0], context_message, *messages[1:]]
+    return [context_message, *messages]
 
 
 def print_checkpoint_message_stats(total: int, valid: int, dropped: int) -> None:
     """Print checkpoint message validation statistics."""
-    print_panel(
+    _panel(
         "Checkpoint 消息",
-        [f"{label('total')} {total}", f"{label('valid')} {valid}", f"{label('dropped')} {dropped}"],
-        accent=Colors.BRIGHT_CYAN,
+        [f"{_label('total')} {total}", f"{_label('valid')} {valid}", f"{_label('dropped')} {dropped}"],
+        accent=_c().primary,
     )
     if dropped > 0:
-        print(f"{Colors.YELLOW}⚠️  部分非法消息会在恢复时丢弃{Colors.RESET}")
+        print(f"{_c().yellow}⚠️  部分非法消息会在恢复时丢弃{_c().text}")
 
 
 def try_restore_checkpoint(agent: Agent, checkpoint_store: CheckpointStore, workspace_dir: Path) -> bool:
@@ -520,10 +353,34 @@ def try_restore_checkpoint(agent: Agent, checkpoint_store: CheckpointStore, work
         validation["valid"],
         validation["dropped"],
     )
-    issues = checkpoint_store.validate_for_workspace(workspace_dir)
-    print_checkpoint_validation(issues)
-    if issues:
+    restore_status = checkpoint_store.evaluate_restore(
+        workspace_dir=workspace_dir,
+        current_tools=_agent_tool_schemas(agent),
+    )
+    print_checkpoint_validation([issue.message for issue in restore_status.issues])
+    if restore_status.mode == "restore_rejected":
         return False
+    if restore_status.mode == "dirty_resume":
+        _panel(
+            "Checkpoint 漂移",
+            [
+                f"{_label('模式')} dirty_resume",
+                *[
+                    _dim(f"- {issue.category}: {issue.path or '-'} {issue.message}")
+                    for issue in restore_status.issues[:8]
+                ],
+            ],
+            accent=_c().warning,
+        )
+    elif restore_status.mode == "conversation_only_resume":
+        _panel(
+            "Checkpoint 恢复",
+            [
+                f"{_label('模式')} conversation_only_resume",
+                _dim("该 checkpoint 不是完成 tool_result/completed 后的一致点，只恢复对话上下文。"),
+            ],
+            accent=_c().warning,
+        )
 
     task_memory_file = workspace_dir / ".mini_agent" / "task_memory.json"
     artifact_verification = verify_task_artifacts(TaskMemoryStore(str(task_memory_file)).load(), workspace_dir)
@@ -533,28 +390,34 @@ def try_restore_checkpoint(agent: Agent, checkpoint_store: CheckpointStore, work
         + artifact_verification["outside_workspace"]
     )
     if drift_count:
-        print_panel(
+        _panel(
             "工作记忆漂移",
             [
-                f"{label('changed')} {artifact_verification['changed']}",
-                f"{label('missing')} {artifact_verification['missing']}",
-                f"{label('outside')} {artifact_verification['outside_workspace']}",
-                dim("恢复会继续；记录的 hash 用于审计，不代表当前文件状态。"),
+                f"{_label('changed')} {artifact_verification['changed']}",
+                f"{_label('missing')} {artifact_verification['missing']}",
+                f"{_label('outside')} {artifact_verification['outside_workspace']}",
+                _dim("恢复会继续；记录的 hash 用于审计，不代表当前文件状态。"),
             ],
-            accent=Colors.BRIGHT_YELLOW,
+            accent=_c().warning,
         )
 
     restored_messages = validation["valid_messages"]
     if not restored_messages:
-        print_panel("Checkpoint", ["最新 checkpoint 无法恢复。"], accent=Colors.BRIGHT_YELLOW)
+        _panel("Checkpoint", ["最新 checkpoint 无法恢复。"], accent=_c().warning)
         return False
 
-    agent.restore_messages(restored_messages)
-    restore_status = checkpoint_store.get_restore_status()
-    lines = [f"{label('状态')} {status_badge('已恢复最新 checkpoint', Colors.BRIGHT_GREEN)}"]
-    if restore_status:
-        lines.append(dim(restore_status))
-    print_panel("Checkpoint", lines, accent=Colors.BRIGHT_GREEN)
+    agent.restore_messages(
+        _with_restore_context(
+            restored_messages,
+            _restore_context_message(restore_status.mode, restore_status.issues),
+        )
+    )
+    restore_summary = checkpoint_store.get_restore_status()
+    lines = [f"{_label('状态')} {_status_badge('已恢复最新 checkpoint', _c().success)}"]
+    lines.append(f"{_label('恢复模式')} {restore_status.mode}")
+    if restore_summary:
+        lines.append(_dim(restore_summary))
+    _panel("Checkpoint", lines, accent=_c().success)
     return True
 
 
@@ -579,6 +442,12 @@ Examples:
   mini-agent eval export-trace --db .mini_agent/traces.sqlite3 --output eval_suites/regression/from_trace.yaml
   mini-agent eval report --db evals.sqlite3
         """,
+    )
+    parser.add_argument(
+        "--config",
+        type=str,
+        default=None,
+        help="Model config path (default: MINI_AGENT_CONFIG or configs/deepseek.yaml)",
     )
     parser.add_argument(
         "--workspace",
@@ -645,7 +514,7 @@ Examples:
         "--suite",
         type=str,
         default=None,
-        help="YAML eval suite path. Requires --real because arbitrary suites need a real Agent runtime.",
+        help="YAML eval suite path. Without --real, the suite must define metadata.fake scripted harness tasks.",
     )
     eval_run_parser.add_argument(
         "--memory-baseline",
@@ -690,16 +559,6 @@ def handle_eval_command(args: argparse.Namespace) -> int:
     db_path = Path(args.db).expanduser().absolute()
     if args.eval_command == "run":
         suite = None
-        if args.suite and not args.real:
-            print_panel(
-                "Eval Run",
-                [
-                    f"{label('suite')} {args.suite}",
-                    f"{label('status')} --suite requires --real",
-                ],
-                accent=Colors.BRIGHT_RED,
-            )
-            return 2
         if args.suite:
             from mini_agent.evals import load_eval_suite_yaml
 
@@ -735,18 +594,29 @@ def handle_eval_command(args: argparse.Namespace) -> int:
         else:
             from benchmarks.agent_benchmark import run_eval_benchmark
 
-            report = asyncio.run(run_eval_benchmark(db_path=db_path))
-        print_panel(
+            try:
+                report = asyncio.run(run_eval_benchmark(db_path=db_path, suite=suite))
+            except ValueError as exc:
+                _panel(
+                    "Eval Run",
+                    [
+                        f"{_label('suite')} {args.suite or 'built-in harness'}",
+                        f"{_label('status')} {exc}",
+                    ],
+                    accent=_c().error,
+                )
+                return 2
+        _panel(
             "Eval Run",
             [
-                f"{label('eval_run_id')} {report.eval_run_id}",
-                f"{label('suite')} {report.suite.suite_key}",
-                f"{label('candidates')} {len(report.candidates)}",
-                f"{label('passed')} {report.case_count - report.failed}/{report.case_count}",
-                f"{label('pass rate')} {report.pass_rate * 100:.2f}%",
-                f"{label('database')} {db_path}",
+                f"{_label('eval_run_id')} {report.eval_run_id}",
+                f"{_label('suite')} {report.suite.suite_key}",
+                f"{_label('candidates')} {len(report.candidates)}",
+                f"{_label('passed')} {report.case_count - report.failed}/{report.case_count}",
+                f"{_label('pass rate')} {report.pass_rate * 100:.2f}%",
+                f"{_label('database')} {db_path}",
             ],
-            accent=Colors.BRIGHT_GREEN if report.failed == 0 else Colors.BRIGHT_YELLOW,
+            accent=_c().success if report.failed == 0 else _c().warning,
         )
         return 0 if report.failed == 0 else 1
 
@@ -755,10 +625,10 @@ def handle_eval_command(args: argparse.Namespace) -> int:
 
         report = EvalSQLiteStore(db_path).load_latest_report()
         if report is None:
-            print_panel(
+            _panel(
                 "Eval Report",
-                [f"{label('database')} {db_path}", f"{label('status')} no eval runs found"],
-                accent=Colors.BRIGHT_YELLOW,
+                [f"{_label('database')} {db_path}", f"{_label('status')} no eval runs found"],
+                accent=_c().warning,
             )
             return 0
         print(format_eval_report(report))
@@ -775,24 +645,24 @@ def handle_eval_command(args: argparse.Namespace) -> int:
                 run_ids=args.run_id or None,
             )
         except ValueError as exc:
-            print_panel(
+            _panel(
                 "Eval Trace Export",
-                [f"{label('database')} {db_path}", f"{label('status')} {exc}"],
-                accent=Colors.BRIGHT_RED,
+                [f"{_label('database')} {db_path}", f"{_label('status')} {exc}"],
+                accent=_c().error,
             )
             return 1
-        print_panel(
+        _panel(
             "Eval Trace Export",
             [
-                f"{label('database')} {db_path}",
-                f"{label('output')} {output_path}",
-                f"{label('tasks')} {exported}",
+                f"{_label('database')} {db_path}",
+                f"{_label('output')} {output_path}",
+                f"{_label('tasks')} {exported}",
             ],
-            accent=Colors.BRIGHT_GREEN,
+            accent=_c().success,
         )
         return 0
 
-    print_panel("Eval", [f"{label('unknown')} {args.eval_command}"], accent=Colors.BRIGHT_RED)
+    _panel("Eval", [f"{_label('unknown')} {args.eval_command}"], accent=_c().error)
     return 2
 
 
@@ -800,13 +670,13 @@ def notify_tool_status(level: str, message: str) -> None:
     """Render tool registry status messages for the CLI."""
 
     if level == "success":
-        print(f"{Colors.GREEN}✓ {message}{Colors.RESET}")
+        print(f"{_c().green}✓ {message}{_c().text}")
     elif level == "warning":
-        print(f"{Colors.YELLOW}⚠ {message}{Colors.RESET}")
+        print(f"{_c().yellow}⚠ {message}{_c().text}")
     elif level == "detail":
-        print(f"{Colors.DIM}  {message}{Colors.RESET}")
+        print(f"{_c().muted}  {message}{_c().text}")
     else:
-        print(f"{Colors.BRIGHT_CYAN}{message}{Colors.RESET}")
+        print(f"{_c().primary}{message}{_c().text}")
 
 
 async def initialize_base_tools(config: Config):
@@ -864,7 +734,7 @@ async def _quiet_cleanup():
         pass
 
 
-async def run_agent(workspace_dir: Path, task: str = None):
+async def run_agent(workspace_dir: Path, task: str = None, config_path: str | Path | None = None):
     """Run Agent in interactive or non-interactive mode.
 
     Args:
@@ -874,38 +744,38 @@ async def run_agent(workspace_dir: Path, task: str = None):
     session_start = datetime.now()
 
     # 1. Load configuration from package directory
-    config_path = Config.get_default_config_path()
+    config_path = Path(config_path).expanduser() if config_path else Config.get_default_config_path()
 
     if not config_path.exists():
         user_config_dir = Path.home() / ".mini-agent" / "config"
-        print_panel(
+        _panel(
             "配置文件缺失",
             [
-                f"{label('搜索路径')} mini_agent/config/config.yaml",
-                f"{label('')} ~/.mini-agent/config/config.yaml",
-                f"{label('')} <package>/config/config.yaml",
+                f"{_label('搜索路径')} mini_agent/config/config.yaml",
+                f"{_label('')} ~/.mini-agent/config/config.yaml",
+                f"{_label('')} <package>/config/config.yaml",
                 "",
-                f"{label('手动创建')} {user_config_dir / 'config.yaml'}",
-                dim("字段示例请参考 README_CN.md，然后填入 API Key 与模型配置。"),
+                f"{_label('手动创建')} {user_config_dir / 'config.yaml'}",
+                _dim("字段示例请参考 README_CN.md，然后填入 API Key 与模型配置。"),
             ],
-            accent=Colors.BRIGHT_RED,
+            accent=_c().error,
         )
         return
 
     try:
         config = Config.from_yaml(config_path)
     except FileNotFoundError:
-        print_panel("配置错误", [f"{label('未找到')} {config_path}"], accent=Colors.BRIGHT_RED)
+        _panel("配置错误", [f"{_label('未找到')} {config_path}"], accent=_c().error)
         return
     except ValueError as e:
-        print_panel("配置错误", [f"{label('错误')} {e}", dim("请检查 YAML 格式与字段。")], accent=Colors.BRIGHT_RED)
+        _panel("配置错误", [f"{_label('错误')} {e}", _dim("请检查 YAML 格式与字段。")], accent=_c().error)
         return
     except Exception as e:
-        print_panel("配置错误", [f"{label('加载失败')} {e}"], accent=Colors.BRIGHT_RED)
+        _panel("配置错误", [f"{_label('加载失败')} {e}"], accent=_c().error)
         return
 
     # 2. Initialize LLM client
-    from mini_agent.retry import RetryConfig as RetryConfigBase
+    from mini_agent.utils.retry import RetryConfig as RetryConfigBase
 
     # Convert configuration format
     retry_config = RetryConfigBase(
@@ -921,14 +791,14 @@ async def run_agent(workspace_dir: Path, task: str = None):
     def on_retry(exception: Exception, attempt: int):
         """Retry callback function to display retry information"""
         next_delay = retry_config.calculate_delay(attempt - 1)
-        print_panel(
+        _panel(
             "LLM 重试",
             [
-                f"{label('第几次')} {attempt}",
-                f"{label('错误')} {exception}",
-                f"{label('等待')} {next_delay:.1f}s 后进入第 {attempt + 1} 次尝试",
+                f"{_label('第几次')} {attempt}",
+                f"{_label('错误')} {exception}",
+                f"{_label('等待')} {next_delay:.1f}s 后进入第 {attempt + 1} 次尝试",
             ],
-            accent=Colors.BRIGHT_YELLOW,
+            accent=_c().warning,
         )
 
     # Convert provider string to LLMProvider enum
@@ -955,20 +825,20 @@ async def run_agent(workspace_dir: Path, task: str = None):
         preserve_thinking=config.llm.preserve_thinking,
     )
     if provider == LLMProvider.OPENAI:
-        print_panel(
+        _panel(
             "OpenAI Prompt Cache",
             [
-                f"{label('状态')} {status_badge('已启用', Colors.BRIGHT_GREEN)}",
-                f"{label('key')} {openai_prompt_cache_key}",
-                f"{label('retention')} {openai_prompt_cache_retention}",
+                f"{_label('状态')} {_status_badge('已启用', _c().success)}",
+                f"{_label('key')} {openai_prompt_cache_key}",
+                f"{_label('retention')} {openai_prompt_cache_retention}",
             ],
-            accent=Colors.BRIGHT_GREEN,
+            accent=_c().success,
         )
 
     # Set retry callback
     if config.llm.retry.enabled:
         llm_client.retry_callback = on_retry
-        print(f"{Colors.GREEN}✓ LLM retry enabled: max {config.llm.retry.max_retries} retries{Colors.RESET}")
+        print(f"{_c().green}✓ LLM retry enabled: max {config.llm.retry.max_retries} retries{_c().text}")
 
     # 3. Initialize base tools (independent of workspace)
     tools, skill_loader = await initialize_base_tools(config)
@@ -990,10 +860,10 @@ async def run_agent(workspace_dir: Path, task: str = None):
         # Show resume info on startup if an active task exists
         resume_summary = task_memory_hook.get_resume_summary()
         if resume_summary and not task:
-            print_panel(
+            _panel(
                 "上次任务记忆",
-                [dim(line) for line in resume_summary.splitlines()],
-                accent=Colors.BRIGHT_YELLOW,
+                [_dim(line) for line in resume_summary.splitlines()],
+                accent=_c().warning,
             )
             answer = (await asyncio.to_thread(input, "是否恢复任务记忆？[y/N]: ")).strip().lower()
             if answer in {"y", "yes"}:
@@ -1013,16 +883,16 @@ async def run_agent(workspace_dir: Path, task: str = None):
         command = str(arguments.get("command", ""))
         run_in_background = bool(arguments.get("run_in_background", False))
 
-        print_panel(
+        _panel(
             "Bash 执行确认",
             [
-                f"{label('工具')} {tool_name}",
-                f"{label('命令')} {command}",
-                f"{label('后台运行')} {run_in_background}",
-                f"{label('风险等级')} {decision.risk_level}",
-                f"{label('命中规则')} {', '.join(decision.matched_rules) or 'none'}",
+                f"{_label('工具')} {tool_name}",
+                f"{_label('命令')} {command}",
+                f"{_label('后台运行')} {run_in_background}",
+                f"{_label('风险等级')} {decision.risk_level}",
+                f"{_label('命中规则')} {', '.join(decision.matched_rules) or 'none'}",
             ],
-            accent=Colors.BRIGHT_YELLOW,
+            accent=_c().warning,
         )
 
         confirmation_prompt_active.set()
@@ -1038,16 +908,16 @@ async def run_agent(workspace_dir: Path, task: str = None):
     if system_prompt_path and system_prompt_path.exists():
         core_system_prompt = system_prompt_path.read_text(encoding="utf-8")
         system_prompt = core_system_prompt
-        print(f"{Colors.GREEN}✓ System prompt loaded: {system_prompt_path}{Colors.RESET}")
+        print(f"{_c().green}✓ System prompt loaded: {system_prompt_path}{_c().text}")
     else:
         core_system_prompt = "You are Mini-Agent, an intelligent assistant that can help users complete various tasks."
         system_prompt = core_system_prompt
-        print(f"{Colors.YELLOW}⚠ System prompt not found, using default{Colors.RESET}")
+        print(f"{_c().yellow}⚠ System prompt not found, using default{_c().text}")
 
     if skill_loader and getattr(skill_loader, "loaded_skills", None):
-        print(f"{Colors.GREEN}✓ Added {len(skill_loader.loaded_skills)} skills metadata to system prompt{Colors.RESET}")
+        print(f"{_c().green}✓ Added {len(skill_loader.loaded_skills)} skills metadata to system prompt{_c().text}")
     if MarkdownMemoryStore(workspace_dir / ".memory").load():
-        print(f"{Colors.GREEN}✓ Added long-term memory layer to system prompt{Colors.RESET}")
+        print(f"{_c().green}✓ Added long-term memory layer to system prompt{_c().text}")
 
     # 7. Create Agent
     runtime_session = AgentSessionFactory(
@@ -1064,6 +934,7 @@ async def run_agent(workspace_dir: Path, task: str = None):
         ),
         task_memory_hook=task_memory_hook,
         checkpoint_store=checkpoint_store,
+        trace_recorder=create_real_trace_recorder(workspace_dir, source="cli"),
     )
     agent = runtime_session.agent
 
@@ -1084,12 +955,12 @@ async def run_agent(workspace_dir: Path, task: str = None):
 
     # 8.5 Non-interactive mode: execute task and exit
     if task:
-        print_panel("任务执行", [f"{label('模式')} 非交互", f"{label('状态')} Agent 开始执行"], accent=Colors.BRIGHT_BLUE)
+        _panel("任务执行", [f"{_label('模式')} 非交互", f"{_label('状态')} Agent 开始执行"], accent=_c().info)
         agent.add_user_message(task)
         try:
             await consume_agent_stream(agent)
         except Exception as e:
-            print_panel("执行错误", [f"{label('错误')} {e}"], accent=Colors.BRIGHT_RED)
+            _panel("执行错误", [f"{_label('错误')} {e}"], accent=_c().error)
         finally:
             print_stats(agent, session_start)
 
@@ -1180,7 +1051,7 @@ async def run_agent(workspace_dir: Path, task: str = None):
                 command = user_input.lower()
 
                 if command in ["/exit", "/quit", "/q"]:
-                    print_panel("退出", ["会话结束，下面是本次统计。"], accent=Colors.BRIGHT_YELLOW)
+                    _panel("退出", ["会话结束，下面是本次统计。"], accent=_c().warning)
                     print_stats(agent, session_start)
                     break
 
@@ -1192,28 +1063,28 @@ async def run_agent(workspace_dir: Path, task: str = None):
                     # Clear message history but keep system prompt
                     old_count = len(agent.messages)
                     agent.messages = [agent.messages[0]]  # Keep only system message
-                    print_panel(
+                    _panel(
                         "清空会话",
                         [
-                            f"{label('已清理')} {old_count - 1} 条消息",
-                            f"{label('保留')} system prompt",
+                            f"{_label('已清理')} {old_count - 1} 条消息",
+                            f"{_label('保留')} system prompt",
                         ],
-                        accent=Colors.BRIGHT_GREEN,
+                        accent=_c().success,
                     )
                     continue
 
                 elif command == "/history":
-                    print_panel(
+                    _panel(
                         "历史消息",
-                        [f"{label('当前数量')} {len(agent.messages)} 条"],
-                        accent=Colors.BRIGHT_CYAN,
+                        [f"{_label('当前数量')} {len(agent.messages)} 条"],
+                        accent=_c().primary,
                     )
                     continue
 
                 elif command == "/resume":
                     summary = checkpoint_store.get_resume_summary()
                     if not summary:
-                        print_panel("Checkpoint", ["当前没有可恢复的 checkpoint。"], accent=Colors.BRIGHT_YELLOW)
+                        _panel("Checkpoint", ["当前没有可恢复的 checkpoint。"], accent=_c().warning)
                         continue
                     print_resume_checkpoint_summary(summary)
                     try_restore_checkpoint(agent, checkpoint_store, workspace_dir)
@@ -1253,21 +1124,21 @@ async def run_agent(workspace_dir: Path, task: str = None):
                     continue
 
                 else:
-                    print_panel(
+                    _panel(
                         "未知命令",
-                        [f"{label('输入')} {user_input}", dim("输入 /help 查看可用命令。")],
-                        accent=Colors.BRIGHT_RED,
+                        [f"{_label('输入')} {user_input}", _dim("输入 /help 查看可用命令。")],
+                        accent=_c().error,
                     )
                     continue
 
             # Normal conversation - exit check
             if user_input.lower() in ["exit", "quit", "q"]:
-                print_panel("退出", ["会话结束，下面是本次统计。"], accent=Colors.BRIGHT_YELLOW)
+                _panel("退出", ["会话结束，下面是本次统计。"], accent=_c().warning)
                 print_stats(agent, session_start)
                 break
 
             # Run Agent with Esc cancellation support
-            print(f"\n{Colors.BRIGHT_BLUE}Agent{Colors.RESET} {Colors.DIM}› 正在思考，按 Esc 可中断{Colors.RESET}\n")
+            print(f"\n{_c().info}Agent{_c().text} {_c().muted}› 正在思考，按 Esc 可中断{_c().text}\n")
             message_checkpoint = len(agent.messages)
             agent.add_user_message(user_input)
 
@@ -1292,7 +1163,7 @@ async def run_agent(workspace_dir: Path, task: str = None):
                             if msvcrt.kbhit():
                                 char = msvcrt.getch()
                                 if char == b"\x1b":  # Esc
-                                    print(f"\n{Colors.BRIGHT_YELLOW}⏹ 已收到 Esc，正在中断...{Colors.RESET}")
+                                    print(f"\n{_c().warning}⏹ 已收到 Esc，正在中断...{_c().text}")
                                     esc_cancelled[0] = True
                                     cancel_event.set()
                                     break
@@ -1320,7 +1191,7 @@ async def run_agent(workspace_dir: Path, task: str = None):
                             if rlist:
                                 char = sys.stdin.read(1)
                                 if char == "\x1b":  # Esc
-                                    print(f"\n{Colors.BRIGHT_YELLOW}⏹ 已收到 Esc，正在中断...{Colors.RESET}")
+                                    print(f"\n{_c().warning}⏹ 已收到 Esc，正在中断...{_c().text}")
                                     esc_cancelled[0] = True
                                     cancel_event.set()
                                     break
@@ -1347,10 +1218,10 @@ async def run_agent(workspace_dir: Path, task: str = None):
                 agent_task.result()
                 if not agent.last_run_completed:
                     agent.truncate_messages(message_checkpoint)
-                    print(f"{Colors.DIM}   已回滚未完成轮次；下一轮会从上一个完整上下文继续。{Colors.RESET}")
+                    print(f"{_c().muted}   已回滚未完成轮次；下一轮会从上一个完整上下文继续。{_c().text}")
 
             except asyncio.CancelledError:
-                print_panel("执行中断", ["Agent 执行已取消。"], accent=Colors.BRIGHT_YELLOW)
+                _panel("执行中断", ["Agent 执行已取消。"], accent=_c().warning)
                 agent.truncate_messages(message_checkpoint)
             finally:
                 agent.cancel_event = None
@@ -1359,17 +1230,17 @@ async def run_agent(workspace_dir: Path, task: str = None):
 
             # Visual separation
             print()
-            print_rule()
+            _print_rule()
             print()
 
         except KeyboardInterrupt:
-            print_panel("退出", ["收到 Ctrl+C，正在结束会话。"], accent=Colors.BRIGHT_YELLOW)
+            _panel("退出", ["收到 Ctrl+C，正在结束会话。"], accent=_c().warning)
             print_stats(agent, session_start)
             break
 
         except Exception as e:
-            print_panel("运行错误", [f"{label('错误')} {e}"], accent=Colors.BRIGHT_RED)
-            print_rule()
+            _panel("运行错误", [f"{_label('错误')} {e}"], accent=_c().error)
+            _print_rule()
 
     # 11. Cleanup MCP connections
     await _quiet_cleanup()
@@ -1386,6 +1257,7 @@ async def consume_agent_stream(agent: Agent) -> str:
         [
             TraceRuntimeEventConsumer(agent.trace_recorder),
             CheckpointRuntimeEventConsumer(agent.checkpoint_store),
+            RealTraceExportConsumer(workspace_dir=agent.workspace_dir, source="cli"),
             consumer,
             ConsoleRuntimeEventConsumer(renderer),
         ],
@@ -1423,7 +1295,7 @@ def main():
     workspace_dir.mkdir(parents=True, exist_ok=True)
 
     # Run the agent (config always loaded from package directory)
-    asyncio.run(run_agent(workspace_dir, task=args.task))
+    asyncio.run(run_agent(workspace_dir, task=args.task, config_path=args.config))
 
 
 if __name__ == "__main__":

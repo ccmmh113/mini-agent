@@ -6,7 +6,7 @@ import platform
 
 import pytest
 
-from mini_agent.runtime import RunContext, ToolRuntime
+from mini_agent.core import RunContext, ToolRuntime
 from mini_agent.tools.bash_tool import BackgroundShellManager, BashKillTool, BashOutputTool, BashTool
 from mini_agent.tools.security import BashSecurityPolicy, check_command_security
 
@@ -291,6 +291,19 @@ async def test_security_blocks_dangerous_command(tmp_path):
     assert "blocked by security policy" in result.error.lower()
 
 
+@pytest.mark.asyncio
+async def test_bash_tool_direct_call_blocks_dangerous_command(tmp_path):
+    """Direct BashTool execution still enforces its security policy."""
+    bash_tool = BashTool(workspace_dir=str(tmp_path))
+
+    result = await bash_tool.execute(command="rm -rf ./important")
+
+    assert not result.success
+    assert "blocked by security policy" in result.error.lower()
+    assert result.metadata["policy_outcome"] == "blocked"
+    assert not (tmp_path / "important").exists()
+
+
 def test_security_parses_quoted_command_head(tmp_path):
     """Test shell-like parsing catches quoted command-name bypasses."""
     decision = check_command_security("r''m -rf ./important", str(tmp_path), BashSecurityPolicy())
@@ -343,11 +356,13 @@ async def test_completed_background_shells_are_cleaned_after_output_is_read():
     assert result.bash_id is not None
 
     bash_id = result.bash_id
-    for _ in range(20):
+    for _ in range(100):
         shell = BackgroundShellManager.get(bash_id)
         if shell and shell.status != "running":
             break
         await asyncio.sleep(0.1)
+    assert shell is not None
+    assert shell.status != "running"
 
     output_tool = BashOutputTool()
     await output_tool.execute(bash_id=bash_id)

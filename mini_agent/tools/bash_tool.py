@@ -13,7 +13,7 @@ from typing import Any
 from pydantic import Field, model_validator
 
 from .base import Tool, ToolResult
-from .security import BashSecurityPolicy, write_bash_audit_event
+from .security import BashSecurityPolicy, check_command_security, write_bash_audit_event
 
 COMPLETED_SHELL_RETENTION_SECONDS = 300
 MAX_COMPLETED_SHELLS = 20
@@ -193,22 +193,13 @@ class BackgroundShellManager:
         async def monitor():
             try:
                 process = shell.process
-                # Continuously read output until process ends
-                while process.returncode is None:
-                    try:
-                        if process.stdout:
-                            line = await asyncio.wait_for(process.stdout.readline(), timeout=0.1)
-                            if line:
-                                decoded_line = line.decode("utf-8", errors="replace").rstrip("\n")
-                                shell.add_output(decoded_line)
-                            else:
-                                break
-                    except asyncio.TimeoutError:
-                        await asyncio.sleep(0.1)
-                        continue
-                    except Exception:
-                        await asyncio.sleep(0.1)
-                        continue
+                if process.stdout:
+                    while True:
+                        line = await process.stdout.readline()
+                        if not line:
+                            break
+                        decoded_line = line.decode("utf-8", errors="replace").rstrip("\n")
+                        shell.add_output(decoded_line)
 
                 # Process ended, wait for exit code
                 try:
@@ -376,6 +367,7 @@ Examples:
         command: str,
         timeout: int = 120,
         run_in_background: bool = False,
+        _runtime_policy_approved: bool = False,
     ) -> ToolResult:
         """Execute shell command with optional background execution.
 
@@ -389,6 +381,31 @@ Examples:
         """
 
         try:
+            if not _runtime_policy_approved:
+                decision = check_command_security(command, self.workspace_dir, self.security_policy)
+                if not decision.allowed:
+                    write_bash_audit_event(
+                        {
+                            "tool": self.name,
+                            "command": command,
+                            "run_in_background": run_in_background,
+                            "decision": "blocked",
+                            "risk_level": decision.risk_level,
+                            "matched_rules": decision.matched_rules,
+                            "reason": decision.reason,
+                        },
+                        self.workspace_dir,
+                        self.security_policy,
+                    )
+                    return BashOutputResult(
+                        success=False,
+                        error=f"Command blocked by security policy: {decision.reason}",
+                        stdout="",
+                        stderr=f"Command blocked by security policy: {decision.reason}",
+                        exit_code=-1,
+                        metadata={"policy_outcome": "blocked"},
+                    )
+
             # Validate timeout
             if timeout > 600:
                 timeout = 600

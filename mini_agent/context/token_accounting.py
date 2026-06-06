@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .schema import TokenCost, TokenPricing, TokenUsage
+from ..schema import TokenCost, TokenPricing, TokenUsage
 
 
 def uncached_prompt_tokens(usage: TokenUsage) -> int:

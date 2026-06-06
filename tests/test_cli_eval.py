@@ -17,6 +17,13 @@ def test_parse_eval_run_command():
     assert args.db == "out/evals.sqlite3"
 
 
+def test_parse_root_config_argument():
+    args = parse_args(["--config", "configs/deepseek.yaml", "--task", "hello"])
+
+    assert args.config == "configs/deepseek.yaml"
+    assert args.task == "hello"
+
+
 def test_parse_eval_report_command():
     args = parse_args(["eval", "report", "--db", "out/evals.sqlite3"])
 
@@ -175,13 +182,71 @@ tasks:
     assert "mini-agent-real-model" in capsys.readouterr().out
 
 
-def test_eval_run_handler_rejects_suite_without_real(tmp_path, capsys):
+def test_eval_run_handler_rejects_non_scripted_suite_without_real(tmp_path, capsys):
     suite_yaml = tmp_path / "suite.yaml"
+    suite_yaml.write_text(
+        """
+suite_id: custom
+name: Custom Suite
+version: v1
+tasks:
+  - task_id: custom-task
+    prompt: Answer custom task
+    expected_output_contains:
+      - ok
+""".strip(),
+        encoding="utf-8",
+    )
     args = parse_args(["eval", "run", "--suite", str(suite_yaml)])
 
     assert handle_eval_command(args) == 2
 
-    assert "--suite requires --real" in capsys.readouterr().out
+    assert "metadata.fake" in capsys.readouterr().out
+
+
+def test_eval_run_handler_accepts_scripted_harness_suite(tmp_path, capsys):
+    suite_yaml = tmp_path / "fake_harness.yaml"
+    suite_yaml.write_text(
+        """
+suite_id: fake-harness-smoke
+name: Fake Harness Smoke
+version: v1
+metadata:
+  eval_layer: fake_harness
+tasks:
+  - task_id: H001
+    prompt: Return H001_OK.
+    expected_output_contains:
+      - H001_OK
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        responses:
+          - content: H001_OK
+""".strip(),
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "evals.sqlite3"
+    args = parse_args(["eval", "run", "--suite", str(suite_yaml), "--db", str(db_path)])
+
+    assert handle_eval_command(args) == 0
+
+    output = capsys.readouterr().out
+    assert "fake-harness-smoke" in output
+    assert EvalSQLiteStore(db_path).load_latest_report().suite.suite_key == "fake-harness-smoke@v1"
+
+
+def test_fake_harness_suite_defines_h001_to_h054_batches():
+    from mini_agent.evals import load_eval_suite_yaml
+
+    suite = load_eval_suite_yaml("eval_suites/harness/fake_harness_suite.yaml")
+
+    assert suite.suite_id == "mini-agent-fake-harness"
+    assert [task.task_id for task in suite.tasks] == [f"H{index:03d}" for index in range(1, 55)]
+    assert {task.metadata.get("batch") for task in suite.tasks[:24]} == {"basic_tool_correctness"}
+    assert {task.metadata.get("batch") for task in suite.tasks[24:38]} == {"exception_security_recovery"}
+    assert {task.metadata.get("batch") for task in suite.tasks[38:]} == {"compression_long_task_lifecycle"}
+    assert all(isinstance(task.metadata.get("fake"), dict) for task in suite.tasks)
 
 
 def test_eval_report_handler_prints_latest_markdown(tmp_path, capsys):

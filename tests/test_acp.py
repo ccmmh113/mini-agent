@@ -9,9 +9,10 @@ from acp import RequestPermissionResponse
 from acp.schema import AllowedOutcome
 
 from mini_agent.acp import MiniMaxACPAgent
-from mini_agent.checkpoint import CheckpointStore
-from mini_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
-from mini_agent.runtime_events import RuntimeEventKind, new_runtime_event
+from mini_agent.observability import real_trace_paths
+from mini_agent.persistence import CheckpointStore
+from mini_agent.settings import AgentConfig, Config, LLMConfig, ToolsConfig
+from mini_agent.core import RuntimeEventKind, new_runtime_event
 from mini_agent.schema import FunctionCall, LLMResponse, ToolCall
 from mini_agent.schema import Message
 from mini_agent.tools.base import Tool, ToolResult
@@ -42,6 +43,19 @@ class DummyLLM:
                 thinking="calling echo",
                 tool_calls=[
                     ToolCall(
+                        id="schema1",
+                        type="function",
+                        function=FunctionCall(name="get_tool_schema", arguments={"tool_name": "echo"}),
+                    )
+                ],
+                finish_reason="tool",
+            )
+        if self.calls == 2:
+            return LLMResponse(
+                content="",
+                thinking="calling echo",
+                tool_calls=[
+                    ToolCall(
                         id="tool1",
                         type="function",
                         function=FunctionCall(name="echo", arguments={"text": "ping"}),
@@ -59,6 +73,18 @@ class BashPermissionLLM:
     async def generate(self, messages, tools):
         self.calls += 1
         if self.calls == 1:
+            return LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="schema1",
+                        type="function",
+                        function=FunctionCall(name="get_tool_schema", arguments={"tool_name": "bash"}),
+                    )
+                ],
+                finish_reason="tool",
+            )
+        if self.calls == 2:
             return LLMResponse(
                 content="",
                 tool_calls=[
@@ -184,7 +210,8 @@ async def test_acp_prompt_persists_ide_trace_with_session_metadata(tmp_path):
     response = await agent.prompt(SimpleNamespace(sessionId=session.sessionId, prompt=[{"text": "hello"}]))
 
     assert response.stopReason == "end_turn"
-    trace_db = tmp_path / ".mini_agent" / "traces.sqlite3"
+    trace_paths = real_trace_paths(tmp_path, "acp")
+    trace_db = trace_paths.db_path
     with sqlite3.connect(trace_db) as connection:
         row = connection.execute(
             "SELECT status, metadata_json FROM agent_runs"
@@ -197,6 +224,8 @@ async def test_acp_prompt_persists_ide_trace_with_session_metadata(tmp_path):
     assert metadata["acp_session_id"] == session.sessionId
     assert metadata["client"] == "jetbrains-acp"
     assert event_count > 0
+    assert (trace_paths.runs_dir).exists()
+    assert any(path.name == "manifest.json" for path in trace_paths.runs_dir.glob("*/manifest.json"))
 
 
 @pytest.mark.asyncio

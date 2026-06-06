@@ -1,6 +1,6 @@
-from mini_agent.request_context import RequestContextBuilder
+from mini_agent.context import RequestContextBuilder
 from mini_agent.schema import FunctionCall, Message, ToolCall
-from mini_agent.summarizer import (
+from mini_agent.context import (
     CONTEXT_COLLAPSE_MESSAGE_NAME,
     CONTEXT_SNIP_MESSAGE_NAME,
     HARNESS_SUMMARY_HEADER,

@@ -10,16 +10,16 @@ from uuid import uuid4
 
 import tiktoken
 
-from .console import AgentConsoleRenderer
-from .context_budget import (
+from ..ui.console import AgentConsoleRenderer
+from .budget import (
     clip_text_to_token_budget,
     count_text_tokens,
     estimate_messages_tokens,
     estimate_tool_tokens as estimate_request_tool_tokens,
 )
-from .llm import LLMClient
-from .runtime_events import RuntimeEventKind
-from .schema import Message
+from ..llm import LLMClient
+from ..core.runtime_events import RuntimeEventKind
+from ..schema import Message
 
 HARNESS_SUMMARY_MESSAGE_NAME = "harness_execution_summary"
 HARNESS_SUMMARY_HEADER = "[Harness Execution Summary]"

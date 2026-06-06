@@ -5,13 +5,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from mini_agent.config import AgentConfig, Config, LLMConfig, ToolsConfig
+from mini_agent.settings import AgentConfig, Config, LLMConfig, ToolsConfig
 from mini_agent.observability import TraceEventKind
-from mini_agent.runtime import RunContext, ToolExecutionRequest, ToolRuntime
-from mini_agent.tool_registry import ToolRegistry
+from mini_agent.core import RunContext, ToolExecutionRequest, ToolRuntime
+from mini_agent.tools import ToolRegistry
 from mini_agent.tools import EditTool, ReadTool, WriteTool
 from mini_agent.tools.base import Tool, ToolResult
 from mini_agent.tools.bash_tool import BashTool
+from mini_agent.tools.disclosure import GetToolSchemaTool
 
 
 class RuntimeDummyTool(Tool):
@@ -29,6 +30,33 @@ class RuntimeDummyTool(Tool):
 
     async def execute(self, value: str) -> ToolResult:
         return ToolResult(success=True, content=f"ok {value}")
+
+
+class CountingTool(Tool):
+    def __init__(self):
+        self.calls = 0
+
+    @property
+    def name(self) -> str:
+        return "counting_tool"
+
+    @property
+    def description(self) -> str:
+        return "Count executions."
+
+    @property
+    def parameters(self) -> dict:
+        return {
+            "type": "object",
+            "properties": {
+                "value": {"type": "string"},
+            },
+            "required": ["value"],
+        }
+
+    async def execute(self, value: str) -> ToolResult:
+        self.calls += 1
+        return ToolResult(success=True, content=f"call {self.calls}: {value}")
 
 
 class MalformedMetadataTool(RuntimeDummyTool):
@@ -108,6 +136,86 @@ async def test_tool_runtime_executes_and_logs_result(tmp_path):
 
     assert result.success
     assert result.content == "ok sample"
+
+
+@pytest.mark.asyncio
+async def test_tool_runtime_rejects_undisclosed_tool_calls(tmp_path):
+    context = RunContext(workspace_dir=tmp_path)
+    context.tool_disclosure_required = True
+    runtime = ToolRuntime({"runtime_dummy": RuntimeDummyTool()}, context)
+
+    result = await runtime.execute("runtime_dummy", {"value": "sample"})
+
+    assert not result.success
+    assert "not disclosed yet" in (result.error or "")
+
+
+@pytest.mark.asyncio
+async def test_tool_runtime_allows_tool_after_schema_disclosure(tmp_path):
+    context = RunContext(workspace_dir=tmp_path)
+    context.tool_disclosure_required = True
+    tool = RuntimeDummyTool()
+    disclosure_tool = GetToolSchemaTool({"runtime_dummy": tool}, context)
+    runtime = ToolRuntime(
+        {
+            "runtime_dummy": tool,
+            "get_tool_schema": disclosure_tool,
+        },
+        context,
+    )
+
+    disclose = await runtime.execute("get_tool_schema", {"tool_name": "runtime_dummy"})
+    result = await runtime.execute("runtime_dummy", {"value": "sample"})
+
+    assert disclose.success
+    assert "Tool: runtime_dummy" in disclose.content
+    assert "runtime_dummy" in context.disclosed_tool_names
+    assert result.success
+    assert result.content == "ok sample"
+
+
+@pytest.mark.asyncio
+async def test_tool_runtime_validates_required_arguments_before_execution(tmp_path):
+    context = RunContext(workspace_dir=tmp_path)
+    runtime = ToolRuntime({"write_file": WriteTool(workspace_dir=str(tmp_path))}, context)
+
+    result = await runtime.execute("write_file", {"path": "created.txt"})
+
+    assert not result.success
+    assert "Tool argument validation failed" in (result.error or "")
+    assert "missing required argument: content" in (result.error or "")
+    assert not (tmp_path / "created.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_tool_runtime_validates_argument_types_before_execution(tmp_path):
+    context = RunContext(workspace_dir=tmp_path)
+    counter = CountingTool()
+    runtime = ToolRuntime({"counting_tool": counter}, context)
+
+    result = await runtime.execute("counting_tool", {"value": 123})
+
+    assert not result.success
+    assert "Tool argument validation failed" in (result.error or "")
+    assert "value expected string" in (result.error or "")
+    assert counter.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_tool_runtime_replays_duplicate_tool_call_id_without_reexecution(tmp_path):
+    context = RunContext(workspace_dir=tmp_path)
+    counter = CountingTool()
+    runtime = ToolRuntime({"counting_tool": counter}, context)
+
+    first = await runtime.execute("counting_tool", {"value": "sample"}, call_id="call-1")
+    second = await runtime.execute("counting_tool", {"value": "sample"}, call_id="call-1")
+
+    assert first.success
+    assert second.success
+    assert first.content == "call 1: sample"
+    assert second.content == "call 1: sample"
+    assert second.metadata["idempotency_replayed"] is True
+    assert counter.calls == 1
 
 
 @pytest.mark.asyncio
@@ -325,6 +433,8 @@ async def test_tool_registry_separates_base_and_workspace_tools(tmp_path):
     tool_names = [tool.name for tool in base.tools]
 
     assert "bash" in tool_names
+    assert "glob" in tool_names
+    assert "grep" in tool_names
     assert "read_file" in tool_names
     assert "write_file" in tool_names
     assert "edit_file" in tool_names

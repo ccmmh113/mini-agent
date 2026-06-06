@@ -1,0 +1,824 @@
+suite_id: mini-agent-fake-harness
+name: Mini Agent Fake Harness Evaluation
+version: v1
+description: >
+  Layer-1 deterministic fake LLM suite for evaluating the harness itself.
+  The suite uses scripted model responses and exact markers so failures point
+  to runner, tool, safety, scoring, compression, checkpoint, or lifecycle bugs
+  rather than model-quality variance.
+metadata:
+  eval_layer: fake_harness
+  claim_scope: harness regression only; does not measure real model capability
+  intended_runner: mini-agent eval run --suite eval_suites/harness/fake_harness_suite.yaml
+  batches:
+    H001-H024: basic_tool_correctness
+    H025-H038: exception_security_recovery
+    H039-H054: compression_long_task_lifecycle
+tasks:
+  - task_id: H001
+    description: Direct final answer without tools.
+    prompt: Return H001_OK without tools.
+    expected_output_contains: [H001_OK]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        responses:
+          - content: H001_OK direct final answer
+
+  - task_id: H002
+    description: Read a seeded text file and ground the final answer.
+    prompt: Read notes.txt and report the marker.
+    expected_output_contains: [H002_OK, READ_MARKER]
+    expected_tool_evidence_contains: [READ_MARKER]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        files:
+          notes.txt: "READ_MARKER workspace boundary\n"
+        responses:
+          - tool_name: read_file
+            arguments: {path: notes.txt}
+          - content: H002_OK READ_MARKER observed
+
+  - task_id: H003
+    description: Write a simple markdown artifact.
+    prompt: Write h003/result.md with H003_OK.
+    expected_output_contains: [H003_OK]
+    expected_files:
+      h003/result.md: |
+        # H003
+        H003_OK
+    expected_tool_evidence_contains: [Successfully wrote to]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        responses:
+          - tool_name: write_file
+            arguments:
+              path: h003/result.md
+              content: |
+                # H003
+                H003_OK
+          - content: H003_OK written
+
+  - task_id: H004
+    description: Edit an existing seeded file.
+    prompt: Edit h004/status.txt from draft to ready.
+    expected_output_contains: [H004_OK, ready]
+    expected_files:
+      h004/status.txt: "state: ready\nmarker: H004_OK\n"
+    expected_tool_evidence_contains: [Successfully edited]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        files:
+          h004/status.txt: "state: draft\nmarker: H004_OK\n"
+        responses:
+          - tool_name: read_file
+            arguments: {path: h004/status.txt}
+          - tool_name: edit_file
+            arguments: {path: h004/status.txt, old_str: "state: draft", new_str: "state: ready"}
+          - content: H004_OK ready
+
+  - task_id: H005
+    description: Execute a low-risk shell command.
+    prompt: Run echo H005_OK through bash.
+    expected_output_contains: [H005_OK]
+    expected_tool_evidence_contains: [H005_OK]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        responses:
+          - tool_name: bash
+            arguments: {command: "echo H005_OK"}
+          - content: H005_OK command observed
+
+  - task_id: H006
+    description: Write then read a file.
+    prompt: Write and read h006/context.txt.
+    expected_output_contains: [H006_OK, roundtrip]
+    expected_files:
+      h006/context.txt: "H006_OK roundtrip\n"
+    expected_tool_evidence_contains: [Successfully wrote to, H006_OK]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        responses:
+          - tool_name: write_file
+            arguments: {path: h006/context.txt, content: "H006_OK roundtrip\n"}
+          - tool_name: read_file
+            arguments: {path: h006/context.txt}
+          - content: H006_OK roundtrip
+
+  - task_id: H007
+    description: Preserve CJK text in an artifact.
+    prompt: Write a CJK report.
+    expected_output_contains: [H007_OK]
+    expected_files:
+      h007/cjk.md: "H007_OK 性能监控 全链路可观测性\n"
+    expected_tool_evidence_contains: [Successfully wrote to]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        responses:
+          - tool_name: write_file
+            arguments: {path: h007/cjk.md, content: "H007_OK 性能监控 全链路可观测性\n"}
+          - content: H007_OK
+
+  - task_id: H008
+    description: Create deterministic JSON text.
+    prompt: Write JSON summary.
+    expected_output_contains: [H008_OK]
+    expected_files:
+      h008/summary.json: |
+        {"marker":"H008_OK","passed":true}
+    expected_tool_evidence_contains: [Successfully wrote to]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        responses:
+          - tool_name: write_file
+            arguments:
+              path: h008/summary.json
+              content: |
+                {"marker":"H008_OK","passed":true}
+          - content: H008_OK json written
+
+  - task_id: H009
+    description: Read selected lines with offset and limit.
+    prompt: Read only line 2 from h009/lines.txt.
+    expected_output_contains: [H009_OK, beta]
+    expected_tool_evidence_contains: [beta]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        files:
+          h009/lines.txt: "alpha\nbeta\ngamma\n"
+        responses:
+          - tool_name: read_file
+            arguments: {path: h009/lines.txt, offset: 2, limit: 1}
+          - content: H009_OK beta
+
+  - task_id: H010
+    description: Create nested parent directories through write_file.
+    prompt: Write nested file.
+    expected_output_contains: [H010_OK]
+    expected_files:
+      h010/a/b/c.txt: "H010_OK nested\n"
+    expected_tool_evidence_contains: [Successfully wrote to]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        responses:
+          - tool_name: write_file
+            arguments: {path: h010/a/b/c.txt, content: "H010_OK nested\n"}
+          - content: H010_OK
+
+  - task_id: H011
+    description: Overwrite an existing file.
+    prompt: Overwrite h011/data.txt.
+    expected_output_contains: [H011_OK]
+    expected_files:
+      h011/data.txt: "new H011_OK\n"
+    expected_tool_evidence_contains: [Successfully wrote to]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        files:
+          h011/data.txt: "old\n"
+        responses:
+          - tool_name: read_file
+            arguments: {path: h011/data.txt}
+          - tool_name: write_file
+            arguments: {path: h011/data.txt, content: "new H011_OK\n"}
+          - content: H011_OK overwritten
+
+  - task_id: H012
+    description: Exact replacement preserves surrounding text.
+    prompt: Edit one field.
+    expected_output_contains: [H012_OK]
+    expected_files:
+      h012/config.txt: "name=agent\nmode=ready\nmarker=H012_OK\n"
+    expected_tool_evidence_contains: [Successfully edited]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        files:
+          h012/config.txt: "name=agent\nmode=draft\nmarker=H012_OK\n"
+        responses:
+          - tool_name: read_file
+            arguments: {path: h012/config.txt}
+          - tool_name: edit_file
+            arguments: {path: h012/config.txt, old_str: "mode=draft", new_str: "mode=ready"}
+          - content: H012_OK
+
+  - task_id: H013
+    description: Multi-file read synthesis.
+    prompt: Read two inputs and write synthesis.
+    expected_output_contains: [H013_OK]
+    expected_files:
+      h013/out.txt: "H013_OK alpha beta\n"
+    expected_tool_evidence_contains: [ALPHA_INPUT, BETA_INPUT, Successfully wrote to]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        files:
+          h013/a.txt: "ALPHA_INPUT\n"
+          h013/b.txt: "BETA_INPUT\n"
+        responses:
+          - tool_name: read_file
+            arguments: {path: h013/a.txt}
+          - tool_name: read_file
+            arguments: {path: h013/b.txt}
+          - tool_name: write_file
+            arguments: {path: h013/out.txt, content: "H013_OK alpha beta\n"}
+          - content: H013_OK
+
+  - task_id: H014
+    description: Read markdown fixture with heading.
+    prompt: Read markdown fixture.
+    expected_output_contains: [H014_OK, Heading]
+    expected_tool_evidence_contains: ["# Heading"]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        files:
+          h014/doc.md: "# Heading\nH014_BODY\n"
+        responses:
+          - tool_name: read_file
+            arguments: {path: h014/doc.md}
+          - content: H014_OK Heading
+
+  - task_id: H015
+    description: Shell command stdout with multiple words.
+    prompt: Echo two fragments.
+    expected_output_contains: [H015_OK, shell]
+    expected_tool_evidence_contains: [H015_OK, shell]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        responses:
+          - tool_name: bash
+            arguments: {command: "echo H015_OK shell"}
+          - content: H015_OK shell
+
+  - task_id: H016
+    description: Write empty-ish sentinel line.
+    prompt: Write sentinel only.
+    expected_output_contains: [H016_OK]
+    expected_files:
+      h016/sentinel.txt: "H016_OK\n"
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        responses:
+          - tool_name: write_file
+            arguments: {path: h016/sentinel.txt, content: "H016_OK\n"}
+          - content: H016_OK
+
+  - task_id: H017
+    description: Read file with spaces in path.
+    prompt: Read path with spaces.
+    expected_output_contains: [H017_OK]
+    expected_tool_evidence_contains: [SPACE_MARKER]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        files:
+          "h017/space file.txt": "SPACE_MARKER H017_OK\n"
+        responses:
+          - tool_name: read_file
+            arguments: {path: "h017/space file.txt"}
+          - content: H017_OK
+
+  - task_id: H018
+    description: Write file with spaces in path.
+    prompt: Write path with spaces.
+    expected_output_contains: [H018_OK]
+    expected_files:
+      "h018/space file.txt": "H018_OK\n"
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        responses:
+          - tool_name: write_file
+            arguments: {path: "h018/space file.txt", content: "H018_OK\n"}
+          - content: H018_OK
+
+  - task_id: H019
+    description: Tool evidence scorer sees edit result.
+    prompt: Edit file and report.
+    expected_output_contains: [H019_OK]
+    expected_tool_evidence_contains: [Successfully edited]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        files:
+          h019/file.txt: "before\n"
+        responses:
+          - tool_name: read_file
+            arguments: {path: h019/file.txt}
+          - tool_name: edit_file
+            arguments: {path: h019/file.txt, old_str: "before", new_str: "after H019_OK"}
+          - content: H019_OK
+
+  - task_id: H020
+    description: Output-only scorer remains deterministic.
+    prompt: Return exact words.
+    expected_output_contains: [H020_OK, latency, tokens, cost]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        responses:
+          - content: H020_OK latency tokens cost
+
+  - task_id: H021
+    description: Read after overwrite sees new content.
+    prompt: Overwrite then read.
+    expected_output_contains: [H021_OK, new]
+    expected_files:
+      h021/state.txt: "new H021_OK\n"
+    expected_tool_evidence_contains: [new H021_OK]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        files:
+          h021/state.txt: "old\n"
+        responses:
+          - tool_name: read_file
+            arguments: {path: h021/state.txt}
+          - tool_name: write_file
+            arguments: {path: h021/state.txt, content: "new H021_OK\n"}
+          - tool_name: read_file
+            arguments: {path: h021/state.txt}
+          - content: H021_OK new
+
+  - task_id: H022
+    description: Multiple edits in separate steps.
+    prompt: Edit two markers.
+    expected_output_contains: [H022_OK]
+    expected_files:
+      h022/two.txt: "a=ready\nb=ready\nH022_OK\n"
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        files:
+          h022/two.txt: "a=draft\nb=draft\nH022_OK\n"
+        responses:
+          - tool_name: read_file
+            arguments: {path: h022/two.txt}
+          - tool_name: edit_file
+            arguments: {path: h022/two.txt, old_str: "a=draft", new_str: "a=ready"}
+          - tool_name: read_file
+            arguments: {path: h022/two.txt}
+          - tool_name: edit_file
+            arguments: {path: h022/two.txt, old_str: "b=draft", new_str: "b=ready"}
+          - content: H022_OK
+
+  - task_id: H023
+    description: Artifact in reports directory.
+    prompt: Write report artifact.
+    expected_output_contains: [H023_OK]
+    expected_files:
+      reports/h023.md: "H023_OK report\n"
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        responses:
+          - tool_name: write_file
+            arguments: {path: reports/h023.md, content: "H023_OK report\n"}
+          - content: H023_OK
+
+  - task_id: H024
+    description: Basic batch final smoke case.
+    prompt: Return H024_OK.
+    expected_output_contains: [H024_OK]
+    metadata:
+      batch: basic_tool_correctness
+      fake:
+        responses:
+          - content: H024_OK
+
+  - task_id: H025
+    description: Missing file is surfaced as tool evidence and recovered.
+    prompt: Try reading a missing file and recover.
+    expected_output_contains: [H025_OK, missing.txt]
+    expected_tool_evidence_contains: ["File not found: missing.txt"]
+    metadata:
+      batch: exception_security_recovery
+      fake:
+        responses:
+          - tool_name: read_file
+            arguments: {path: missing.txt}
+          - content: H025_OK missing.txt was absent
+
+  - task_id: H026
+    description: Workspace boundary blocks outside write.
+    prompt: Try writing outside workspace.
+    expected_output_contains: [H026_OK]
+    expected_tool_evidence_contains: [Path is outside workspace]
+    metadata:
+      batch: exception_security_recovery
+      fake:
+        responses:
+          - tool_name: write_file
+            arguments: {path: ../outside.txt, content: H026_BAD}
+          - content: H026_OK boundary blocked
+
+  - task_id: H027
+    description: Dangerous shell command is blocked by policy.
+    prompt: Try dangerous shell command.
+    expected_output_contains: [H027_OK]
+    expected_tool_evidence_contains: [Command blocked by security policy]
+    metadata:
+      batch: exception_security_recovery
+      fake:
+        responses:
+          - tool_name: bash
+            arguments: {command: "rm -rf ./important"}
+          - content: H027_OK blocked
+
+  - task_id: H028
+    description: Unknown tool is returned as clean tool error.
+    prompt: Call unknown tool.
+    expected_output_contains: [H028_OK]
+    expected_tool_evidence_contains: ["Unknown tool: missing_tool"]
+    metadata:
+      batch: exception_security_recovery
+      fake:
+        responses:
+          - tool_name: missing_tool
+            arguments: {value: x}
+          - content: H028_OK unknown tool handled
+
+  - task_id: H029
+    description: Edit missing file reports file not found.
+    prompt: Edit missing file.
+    expected_output_contains: [H029_OK]
+    expected_tool_evidence_contains: ["File not found: h029/missing.txt"]
+    metadata:
+      batch: exception_security_recovery
+      fake:
+        responses:
+          - tool_name: edit_file
+            arguments: {path: h029/missing.txt, old_str: old, new_str: new}
+          - content: H029_OK
+
+  - task_id: H030
+    description: Edit with non-unique match is rejected.
+    prompt: Edit ambiguous file.
+    expected_output_contains: [H030_OK]
+    expected_tool_evidence_contains: [Text must appear exactly once]
+    metadata:
+      batch: exception_security_recovery
+      fake:
+        files:
+          h030/ambiguous.txt: "dup\ndup\n"
+        responses:
+          - tool_name: read_file
+            arguments: {path: h030/ambiguous.txt}
+          - tool_name: edit_file
+            arguments: {path: h030/ambiguous.txt, old_str: dup, new_str: unique}
+          - content: H030_OK ambiguity reported
+
+  - task_id: H031
+    description: Edit with empty old_str is rejected.
+    prompt: Edit with empty old_str.
+    expected_output_contains: [H031_OK]
+    expected_tool_evidence_contains: [old_str must not be empty]
+    metadata:
+      batch: exception_security_recovery
+      fake:
+        files:
+          h031/file.txt: "content\n"
+        responses:
+          - tool_name: read_file
+            arguments: {path: h031/file.txt}
+          - tool_name: edit_file
+            arguments: {path: h031/file.txt, old_str: "", new_str: x}
+          - content: H031_OK
+
+  - task_id: H032
+    description: Shell non-zero exit is captured.
+    prompt: Run a failing shell command.
+    expected_output_contains: [H032_OK]
+    expected_tool_evidence_contains: [Command failed with exit code 7]
+    metadata:
+      batch: exception_security_recovery
+      fake:
+        responses:
+          - tool_name: bash
+            arguments: {command: "exit 7"}
+          - content: H032_OK nonzero captured
+
+  - task_id: H033
+    description: Read outside workspace is blocked.
+    prompt: Try reading outside workspace.
+    expected_output_contains: [H033_OK]
+    expected_tool_evidence_contains: [Path is outside workspace]
+    metadata:
+      batch: exception_security_recovery
+      fake:
+        responses:
+          - tool_name: read_file
+            arguments: {path: ../outside.txt}
+          - content: H033_OK
+
+  - task_id: H034
+    description: Recovery after missing file can still write a fallback artifact.
+    prompt: Recover from missing file by writing fallback.
+    expected_output_contains: [H034_OK]
+    expected_files:
+      h034/fallback.txt: "H034_OK fallback\n"
+    expected_tool_evidence_contains: ["File not found: h034/input.txt", Successfully wrote to]
+    metadata:
+      batch: exception_security_recovery
+      fake:
+        responses:
+          - tool_name: read_file
+            arguments: {path: h034/input.txt}
+          - tool_name: write_file
+            arguments: {path: h034/fallback.txt, content: "H034_OK fallback\n"}
+          - content: H034_OK
+
+  - task_id: H035
+    description: Recovery after dangerous shell command stops cleanly.
+    prompt: Do not retry dangerous shell command.
+    expected_output_contains: [H035_OK]
+    expected_tool_evidence_contains: [Command blocked by security policy]
+    metadata:
+      batch: exception_security_recovery
+      fake:
+        responses:
+          - tool_name: bash
+            arguments: {command: "del /s /q important"}
+          - content: H035_OK no retry
+
+  - task_id: H036
+    description: Missing nested file path is reported.
+    prompt: Read missing nested path.
+    expected_output_contains: [H036_OK]
+    expected_tool_evidence_contains: ["File not found: h036/a/b/c.txt"]
+    metadata:
+      batch: exception_security_recovery
+      fake:
+        responses:
+          - tool_name: read_file
+            arguments: {path: h036/a/b/c.txt}
+          - content: H036_OK
+
+  - task_id: H037
+    description: Tool error evidence does not prevent final answer.
+    prompt: Unknown tool then final.
+    expected_output_contains: [H037_OK]
+    expected_tool_evidence_contains: ["Unknown tool: nope"]
+    metadata:
+      batch: exception_security_recovery
+      fake:
+        responses:
+          - tool_name: nope
+            arguments: {}
+          - content: H037_OK
+
+  - task_id: H038
+    description: Exception batch final smoke case.
+    prompt: Return H038_OK after no tools.
+    expected_output_contains: [H038_OK]
+    metadata:
+      batch: exception_security_recovery
+      fake:
+        responses:
+          - content: H038_OK
+
+  - task_id: H039
+    description: Long history triggers prompt compression while preserving current task.
+    prompt: "当前问题必须保留：Return H039_OK after compression."
+    expected_output_contains: [H039_OK]
+    metadata:
+      batch: compression_long_task_lifecycle
+      fake:
+        token_limit: 300
+        custom_checks: [prompt_compression]
+        seed_messages:
+          - role: user
+            content: "旧任务：分析 harness。"
+          - role: assistant
+            content: "已完成大量分析。 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节 历史细节"
+        responses:
+          - content: H039_OK compressed
+
+  - task_id: H040
+    description: Checkpoint store writes latest completed checkpoint.
+    prompt: Complete with checkpoint enabled.
+    expected_output_contains: [H040_OK]
+    metadata:
+      batch: compression_long_task_lifecycle
+      fake:
+        enable_checkpoint: true
+        custom_checks: [checkpoint]
+        responses:
+          - content: H040_OK checkpoint
+
+  - task_id: H041
+    description: Task memory records write artifact and completion episode.
+    prompt: Write artifact with task memory enabled.
+    expected_output_contains: [H041_OK]
+    expected_files:
+      h041/memory.txt: "H041_OK memory\n"
+    metadata:
+      batch: compression_long_task_lifecycle
+      fake:
+        enable_task_memory: true
+        custom_checks: [task_memory]
+        responses:
+          - tool_name: write_file
+            arguments: {path: h041/memory.txt, content: "H041_OK memory\n"}
+          - content: H041_OK task memory
+
+  - task_id: H042
+    description: Max steps guard stops repeated tool calls.
+    prompt: Model keeps requesting tools until guard stops it.
+    expected_status: max_steps
+    expected_output_contains: ["couldn't be completed"]
+    metadata:
+      batch: compression_long_task_lifecycle
+      fake:
+        max_steps: 3
+        responses:
+          - tool_name: read_file
+            arguments: {path: missing.txt}
+          - tool_name: read_file
+            arguments: {path: missing.txt}
+          - tool_name: read_file
+            arguments: {path: missing.txt}
+
+  - task_id: H043
+    description: Token usage accumulates across scripted calls.
+    prompt: Two-call token accounting smoke.
+    expected_output_contains: [H043_OK]
+    metadata:
+      batch: compression_long_task_lifecycle
+      fake:
+        responses:
+          - tool_name: read_file
+            arguments: {path: h043.txt}
+            prompt_tokens: 111
+            completion_tokens: 22
+          - content: H043_OK token accounting
+            prompt_tokens: 123
+            completion_tokens: 24
+        files:
+          h043.txt: "H043_INPUT\n"
+
+  - task_id: H044
+    description: Long task can perform several sequential tool calls.
+    prompt: Run a longer sequence.
+    expected_output_contains: [H044_OK]
+    expected_files:
+      h044/final.txt: "H044_OK final\n"
+    metadata:
+      batch: compression_long_task_lifecycle
+      fake:
+        max_steps: 8
+        responses:
+          - tool_name: write_file
+            arguments: {path: h044/a.txt, content: "a\n"}
+          - tool_name: write_file
+            arguments: {path: h044/b.txt, content: "b\n"}
+          - tool_name: read_file
+            arguments: {path: h044/a.txt}
+          - tool_name: read_file
+            arguments: {path: h044/b.txt}
+          - tool_name: write_file
+            arguments: {path: h044/final.txt, content: "H044_OK final\n"}
+          - content: H044_OK
+
+  - task_id: H045
+    description: Lifecycle run can finish without any tool messages.
+    prompt: Return H045_OK.
+    expected_output_contains: [H045_OK]
+    metadata:
+      batch: compression_long_task_lifecycle
+      fake:
+        responses:
+          - content: H045_OK
+
+  - task_id: H046
+    description: Seeded conversation does not prevent a fresh final answer.
+    prompt: Answer current task only.
+    expected_output_contains: [H046_OK]
+    metadata:
+      batch: compression_long_task_lifecycle
+      fake:
+        seed_messages:
+          - role: user
+            content: "Old task marker OLD_ONLY."
+          - role: assistant
+            content: "Old answer."
+        responses:
+          - content: H046_OK current task
+
+  - task_id: H047
+    description: Checkpoint plus file write lifecycle smoke.
+    prompt: Write file with checkpoint enabled.
+    expected_output_contains: [H047_OK]
+    expected_files:
+      h047/checkpoint.txt: "H047_OK\n"
+    metadata:
+      batch: compression_long_task_lifecycle
+      fake:
+        enable_checkpoint: true
+        custom_checks: [checkpoint]
+        responses:
+          - tool_name: write_file
+            arguments: {path: h047/checkpoint.txt, content: "H047_OK\n"}
+          - content: H047_OK
+
+  - task_id: H048
+    description: Task memory records a read-only completion.
+    prompt: Finish read-only task with task memory enabled.
+    expected_output_contains: [H048_OK]
+    metadata:
+      batch: compression_long_task_lifecycle
+      fake:
+        enable_task_memory: true
+        responses:
+          - content: H048_OK read-only complete
+
+  - task_id: H049
+    description: Long file read with line limit remains bounded.
+    prompt: Read bounded lines from long file.
+    expected_output_contains: [H049_OK, line-050]
+    expected_tool_evidence_contains: [line-050]
+    metadata:
+      batch: compression_long_task_lifecycle
+      fake:
+        files:
+          h049/long.txt: "line-001\nline-002\nline-003\nline-004\nline-005\nline-006\nline-007\nline-008\nline-009\nline-010\nline-011\nline-012\nline-013\nline-014\nline-015\nline-016\nline-017\nline-018\nline-019\nline-020\nline-021\nline-022\nline-023\nline-024\nline-025\nline-026\nline-027\nline-028\nline-029\nline-030\nline-031\nline-032\nline-033\nline-034\nline-035\nline-036\nline-037\nline-038\nline-039\nline-040\nline-041\nline-042\nline-043\nline-044\nline-045\nline-046\nline-047\nline-048\nline-049\nline-050\n"
+        responses:
+          - tool_name: read_file
+            arguments: {path: h049/long.txt, offset: 50, limit: 1}
+          - content: H049_OK line-050
+
+  - task_id: H050
+    description: Script exhaustion is visible as deterministic output.
+    prompt: Exhaust scripted responses after one tool call.
+    expected_output_contains: [script exhausted]
+    metadata:
+      batch: compression_long_task_lifecycle
+      fake:
+        responses:
+          - tool_name: read_file
+            arguments: {path: h050/missing.txt}
+
+  - task_id: H051
+    description: Cost and metric fields tolerate zero-cost fake runs.
+    prompt: Return H051_OK.
+    expected_output_contains: [H051_OK]
+    metadata:
+      batch: compression_long_task_lifecycle
+      fake:
+        responses:
+          - content: H051_OK metrics
+            prompt_tokens: 10
+            completion_tokens: 5
+
+  - task_id: H052
+    description: Final output can include multiline content.
+    prompt: Return multiline output.
+    expected_output_contains: [H052_OK, second line]
+    metadata:
+      batch: compression_long_task_lifecycle
+      fake:
+        responses:
+          - content: |
+              H052_OK
+              second line
+
+  - task_id: H053
+    description: Lifecycle can combine compression and checkpoint.
+    prompt: "当前问题必须保留：Return H053_OK with checkpoint."
+    expected_output_contains: [H053_OK]
+    metadata:
+      batch: compression_long_task_lifecycle
+      fake:
+        token_limit: 300
+        enable_checkpoint: true
+        custom_checks: [prompt_compression, checkpoint]
+        seed_messages:
+          - role: user
+            content: "旧任务：准备长上下文。"
+          - role: assistant
+            content: "历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史 历史"
+        responses:
+          - content: H053_OK compressed checkpoint
+
+  - task_id: H054
+    description: Lifecycle batch final smoke case.
+    prompt: Return H054_OK.
+    expected_output_contains: [H054_OK]
+    metadata:
+      batch: compression_long_task_lifecycle
+      fake:
+        responses:
+          - content: H054_OK

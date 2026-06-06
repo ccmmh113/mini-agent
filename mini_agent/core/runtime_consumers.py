@@ -7,9 +7,9 @@ from pathlib import Path
 from datetime import datetime
 from typing import Protocol
 
-from .checkpoint import CheckpointStore
-from .console import AgentConsoleRenderer
-from .observability import (
+from ..persistence import CheckpointStore
+from ..ui.console import AgentConsoleRenderer
+from ..observability import (
     LLMCallRecord,
     RunRecord,
     RunStatus,
@@ -20,8 +20,8 @@ from .observability import (
     TraceRecorder,
 )
 from .runtime_events import RuntimeEvent, RuntimeEventKind, new_runtime_event
-from .schema import Message, TokenCost
-from .tools.base import ToolResult
+from ..schema import Message, TokenCost
+from ..tools.base import ToolResult
 
 
 class RuntimeEventConsumer(Protocol):
@@ -53,6 +53,7 @@ class ConsoleRuntimeEventConsumer:
 
     def __init__(self, renderer: AgentConsoleRenderer | None = None) -> None:
         self.renderer = renderer or AgentConsoleRenderer()
+        self._tool_started: dict[str, RuntimeEvent] = {}
 
     async def handle(self, event: RuntimeEvent) -> list[RuntimeEvent] | None:
         if event.kind is RuntimeEventKind.STEP_STARTED:
@@ -67,10 +68,21 @@ class ConsoleRuntimeEventConsumer:
                 self.renderer.assistant_response(text)
             return None
 
+        if event.kind is RuntimeEventKind.ASSISTANT_THOUGHT:
+            text = str(event.payload.get("text") or "")
+            if text:
+                self.renderer.assistant_thought(text)
+            return None
+
         if event.kind is RuntimeEventKind.TOOL_CALL_STARTED:
+            tool_call_id = event.payload.get("tool_call_id")
+            if isinstance(tool_call_id, str):
+                self._tool_started[tool_call_id] = event
             self.renderer.tool_call(
                 str(event.payload.get("tool_name") or "tool"),
                 event.payload.get("arguments") if isinstance(event.payload.get("arguments"), dict) else {},
+                tool_call_id=tool_call_id if isinstance(tool_call_id, str) else None,
+                step=int(event.payload.get("step_index") or event.step_index),
             )
             return None
 
@@ -79,12 +91,20 @@ class ConsoleRuntimeEventConsumer:
             RuntimeEventKind.TOOL_CALL_FAILED,
             RuntimeEventKind.TOOL_CALL_BLOCKED,
         }:
+            tool_call_id = event.payload.get("tool_call_id")
+            started = self._tool_started.get(tool_call_id) if isinstance(tool_call_id, str) else None
+            metadata = event.payload.get("metadata") if isinstance(event.payload.get("metadata"), dict) else {}
             self.renderer.tool_result(
                 ToolResult(
                     success=bool(event.payload.get("success")),
                     content=str(event.payload.get("content") or ""),
                     error=event.payload.get("error"),
-                )
+                ),
+                tool_call_id=tool_call_id if isinstance(tool_call_id, str) else None,
+                tool_name=str(event.payload.get("tool_name") or ""),
+                duration_ms=_duration_ms(started.created_at, event.created_at) if started else None,
+                metadata=metadata,
+                policy_outcome=event.payload.get("policy_outcome"),
             )
             return None
 
@@ -120,8 +140,19 @@ class CheckpointRuntimeEventConsumer:
 
     def __init__(self, checkpoint_store: CheckpointStore | None) -> None:
         self.checkpoint_store = checkpoint_store
+        self._affected_paths_by_run: dict[str, set[str]] = {}
+        self._completed_tool_call_ids_by_run: dict[str, list[str]] = {}
+        self._idempotency_keys_by_run: dict[str, set[str]] = {}
 
     async def handle(self, event: RuntimeEvent) -> list[RuntimeEvent] | None:
+        if event.kind in {
+            RuntimeEventKind.TOOL_CALL_COMPLETED,
+            RuntimeEventKind.TOOL_CALL_FAILED,
+            RuntimeEventKind.TOOL_CALL_BLOCKED,
+        }:
+            self._record_tool_evidence(event)
+            return None
+
         if event.kind is not RuntimeEventKind.CHECKPOINT_REQUESTED or self.checkpoint_store is None:
             return None
 
@@ -140,6 +171,20 @@ class CheckpointRuntimeEventConsumer:
                 for tool_name in event.payload.get("available_tools", [])
                 if isinstance(tool_name, str)
             ],
+            tool_schemas=event.payload.get("tool_schemas") if isinstance(event.payload.get("tool_schemas"), dict) else None,
+            disclosed_tool_names=[
+                str(tool_name)
+                for tool_name in event.payload.get("disclosed_tool_names", [])
+                if isinstance(tool_name, str)
+            ],
+            disclosure_order=[
+                str(tool_name)
+                for tool_name in event.payload.get("disclosure_order", [])
+                if isinstance(tool_name, str)
+            ],
+            affected_paths=sorted(self._affected_paths_by_run.get(event.run_id, set())),
+            completed_tool_call_ids=list(self._completed_tool_call_ids_by_run.get(event.run_id, [])),
+            idempotency_keys=sorted(self._idempotency_keys_by_run.get(event.run_id, set())),
         )
         return [
             new_runtime_event(
@@ -154,6 +199,28 @@ class CheckpointRuntimeEventConsumer:
                 },
             )
         ]
+
+    def _record_tool_evidence(self, event: RuntimeEvent) -> None:
+        metadata = event.payload.get("metadata")
+        if not isinstance(metadata, dict):
+            return
+
+        affected_paths = metadata.get("affected_paths")
+        if isinstance(affected_paths, list):
+            run_paths = self._affected_paths_by_run.setdefault(event.run_id, set())
+            for path in affected_paths:
+                if isinstance(path, str):
+                    run_paths.add(path)
+
+        tool_call_id = event.payload.get("tool_call_id")
+        if isinstance(tool_call_id, str) and event.kind is RuntimeEventKind.TOOL_CALL_COMPLETED:
+            completed = self._completed_tool_call_ids_by_run.setdefault(event.run_id, [])
+            if tool_call_id not in completed:
+                completed.append(tool_call_id)
+
+        idempotency_key = metadata.get("idempotency_key")
+        if isinstance(idempotency_key, str):
+            self._idempotency_keys_by_run.setdefault(event.run_id, set()).add(idempotency_key)
 
 
 class TraceRuntimeEventConsumer:

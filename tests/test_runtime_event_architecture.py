@@ -4,10 +4,9 @@ import inspect
 from pathlib import Path
 
 import mini_agent
-import mini_agent.agent as agent_module
-import mini_agent.runtime as runtime_module
-from mini_agent.agent import Agent
-from mini_agent.runtime import ToolRuntime
+import mini_agent.core.agent as agent_module
+import mini_agent.core.runtime as runtime_module
+from mini_agent.core import Agent, ToolRuntime
 
 
 def test_agent_has_no_direct_trace_recording_helpers():

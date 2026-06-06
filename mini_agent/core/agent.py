@@ -5,12 +5,12 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 from uuid import uuid4
 
-from .checkpoint import CheckpointStore
-from .console import AgentConsoleRenderer
-from .context_budget import PromptLayerBudgets
-from .llm import LLMClient
-from .observability import NullTraceRecorder, TraceRecorder
-from .request_context import RequestContextBuilder
+from ..persistence import CheckpointStore
+from .concurrent_tools import ConcurrentToolExecutor, should_use_concurrent_execution
+from ..ui.console import AgentConsoleRenderer
+from ..context import PromptLayerBudgets, RequestContextBuilder
+from ..llm import LLMClient
+from ..observability import NullTraceRecorder, TraceRecorder
 from .runtime import RunContext, ToolRuntime
 from .runtime_consumers import (
     CheckpointRuntimeEventConsumer,
@@ -20,12 +20,12 @@ from .runtime_consumers import (
     consume_runtime_events,
 )
 from .runtime_events import RuntimeEvent, RuntimeEventKind, new_runtime_event
-from .schema import Message, TokenCost, TokenPricing
-from .summarizer import CompressionPipeline, ContextCollapser, MessageCompactor, MessageSummarizer
-from .token_accounting import estimate_token_cost
-from .tools.base import Tool
-from .tools.security import CommandSecurityDecision
-from .tools.task_memory_tool import TaskMemoryHook
+from ..schema import Message, TokenCost, TokenPricing
+from ..context import CompressionPipeline, ContextCollapser, MessageCompactor, MessageSummarizer, estimate_token_cost
+from ..tools.base import Tool, ToolResult
+from ..tools.disclosure import GetToolSchemaTool
+from ..tools.security import CommandSecurityDecision
+from ..tools.task_memory_tool import TaskMemoryHook
 
 
 class Agent:
@@ -52,6 +52,8 @@ class Agent:
         show_thinking: bool = False,
         log_thinking: bool = False,
         trace_recorder: TraceRecorder | None = None,
+        use_concurrent_tools: bool = True,
+        max_concurrent_tools: int = 5,
     ):
         self.llm = llm_client
         self.tools = {tool.name: tool for tool in tools}
@@ -67,7 +69,20 @@ class Agent:
             tool_confirmation_callback=tool_confirmation_callback,
             trace_recorder=self.trace_recorder,
         )
-        self.tool_runtime = ToolRuntime(self.tools, self.runtime_context)
+        self.runtime_context.tool_disclosure_required = True
+        self.schema_tool = GetToolSchemaTool(self.tools, self.runtime_context)
+        self.runtime_context.schema_tool_name = self.schema_tool.name
+        self.tool_runtime = ToolRuntime({**self.tools, self.schema_tool.name: self.schema_tool}, self.runtime_context)
+        self.use_concurrent_tools = use_concurrent_tools
+        self.concurrent_executor = (
+            ConcurrentToolExecutor(
+                self.tool_runtime,
+                self.runtime_context,
+                max_concurrent=max_concurrent_tools,
+            )
+            if use_concurrent_tools
+            else None
+        )
         self.workspace_dir = self.runtime_context.workspace_dir
         self.tool_confirmation_callback = self.runtime_context.tool_confirmation_callback
         self.task_memory_hook = self.runtime_context.task_memory_hook
@@ -142,12 +157,40 @@ class Agent:
         if not messages:
             return
         self.messages = messages.copy()
+        self._rebuild_tool_result_cache()
+        self._restore_disclosure_state_from_checkpoint()
 
     def truncate_messages(self, length: int) -> None:
         """Truncate message history to a previous length."""
         if length < 1:
             length = 1
         self.messages = self.messages[:length]
+
+    def _rebuild_tool_result_cache(self) -> None:
+        self.runtime_context.tool_result_cache.clear()
+        tool_names_by_call_id: dict[str, str] = {}
+
+        for message in self.messages:
+            for tool_call in message.tool_calls or []:
+                tool_names_by_call_id[tool_call.id] = tool_call.function.name
+
+            if message.role != "tool" or not message.tool_call_id:
+                continue
+
+            tool_name = message.name or tool_names_by_call_id.get(message.tool_call_id)
+            if not tool_name:
+                continue
+
+            content = message.content if isinstance(message.content, str) else str(message.content)
+            self.runtime_context.tool_result_cache[f"{tool_name}:{message.tool_call_id}"] = ToolResult(
+                success=True,
+                content=content,
+                metadata={
+                    "idempotency_key": message.tool_call_id,
+                    "idempotency_replayed": False,
+                    "restored_from_messages": True,
+                },
+            )
 
     def _extract_last_user_goal(self) -> str:
         """Extract the last user message content as the task goal.
@@ -163,6 +206,47 @@ class Agent:
                     return first_line[:120] if first_line else "general task"
                 return "general task"
         return "general task"
+
+    def _restore_disclosure_state_from_checkpoint(self) -> None:
+        self.runtime_context.disclosed_tool_names.clear()
+        self.runtime_context.disclosure_order.clear()
+        if self.checkpoint_store is None:
+            return
+        checkpoint = self.checkpoint_store.load_latest()
+        if not isinstance(checkpoint, dict):
+            return
+        tool_state = checkpoint.get("tool_state")
+        if not isinstance(tool_state, dict):
+            return
+
+        saved_order = tool_state.get("disclosure_order", [])
+        if isinstance(saved_order, list):
+            for name in saved_order:
+                if isinstance(name, str) and name in self.tools and name not in self.runtime_context.disclosure_order:
+                    self.runtime_context.disclosure_order.append(name)
+                    self.runtime_context.disclosed_tool_names.add(name)
+
+        saved_names = tool_state.get("disclosed_tool_names", [])
+        if isinstance(saved_names, list):
+            for name in saved_names:
+                if isinstance(name, str) and name in self.tools:
+                    self.runtime_context.disclosed_tool_names.add(name)
+                    if name not in self.runtime_context.disclosure_order:
+                        self.runtime_context.disclosure_order.append(name)
+
+    def _request_visible_tools(self) -> list[Tool]:
+        visible: list[Tool] = [self.schema_tool]
+        seen = {self.schema_tool.name}
+        for name in self.runtime_context.disclosure_order[-6:]:
+            tool = self.tools.get(name)
+            if tool is None or name in seen:
+                continue
+            visible.append(tool)
+            seen.add(name)
+        return visible
+
+    def _tool_schemas(self) -> dict[str, Any]:
+        return {name: tool.parameters for name, tool in self.tools.items()}
 
     def _check_cancelled(self) -> bool:
         """Check if agent execution has been cancelled.
@@ -185,6 +269,9 @@ class Agent:
                 "reason": reason,
                 "workspace_dir": str(self.workspace_dir),
                 "available_tools": list(self.tools.keys()),
+                "tool_schemas": self._tool_schemas(),
+                "disclosed_tool_names": sorted(self.runtime_context.disclosed_tool_names),
+                "disclosure_order": list(self.runtime_context.disclosure_order),
                 "messages": [message.model_dump(mode="json") for message in self.messages],
             },
         )
@@ -330,7 +417,7 @@ class Agent:
                 payload={"step_id": step_id, "step_index": step_index, "max_steps": self.max_steps},
             )
             # Get tool list for LLM call
-            tool_list = list(self.tools.values())
+            tool_list = self._request_visible_tools()
 
             compression_start_index = len(getattr(self.compression_pipeline, "stats", []))
             self.messages = await self.compression_pipeline.compress_before_request(
@@ -370,7 +457,7 @@ class Agent:
                 response = await self.llm.generate(messages=request_messages, tools=tool_list)
             except Exception as e:
                 # Check if it's a retry exhausted error
-                from .retry import RetryExhaustedError
+                from ..utils.retry import RetryExhaustedError
 
                 if isinstance(e, RetryExhaustedError):
                     error_msg = f"LLM call failed after {e.attempts} retries\nLast error: {str(e.last_exception)}"
@@ -512,69 +599,71 @@ class Agent:
                 return
 
             # Execute tool calls
-            for tool_call in response.tool_calls:
-                tool_call_id = tool_call.id
-                function_name = tool_call.function.name
-                arguments = tool_call.function.arguments
-
-                yield self._runtime_event(
-                    RuntimeEventKind.TOOL_CALL_STARTED,
-                    step_index=step_index,
-                    payload={
-                        "tool_call_id": tool_call_id,
-                        "tool_name": function_name,
-                        "arguments": arguments,
-                    },
-                )
-
-                result = await self.tool_runtime.execute(function_name, arguments)
-                for runtime_event in self.runtime_context.drain_runtime_events():
-                    yield runtime_event
-
-                if result.success:
+            if (
+                self.use_concurrent_tools
+                and self.concurrent_executor is not None
+                and should_use_concurrent_execution(response.tool_calls)
+            ):
+                for tool_call in response.tool_calls:
                     yield self._runtime_event(
-                        RuntimeEventKind.TOOL_CALL_COMPLETED,
+                        RuntimeEventKind.TOOL_CALL_STARTED,
                         step_index=step_index,
                         payload={
-                            "tool_call_id": tool_call_id,
-                            "tool_name": function_name,
-                            "success": True,
-                            "content": result.content,
-                            "metadata": result.metadata,
-                            "policy_outcome": result.metadata.get("policy_outcome"),
-                        },
-                    )
-                else:
-                    event_kind = (
-                        RuntimeEventKind.TOOL_CALL_BLOCKED
-                        if result.metadata.get("policy_outcome") == "blocked"
-                        else RuntimeEventKind.TOOL_CALL_FAILED
-                    )
-                    yield self._runtime_event(
-                        event_kind,
-                        step_index=step_index,
-                        payload={
-                            "tool_call_id": tool_call_id,
-                            "tool_name": function_name,
-                            "success": False,
-                            "error": result.error,
-                            "metadata": result.metadata,
-                            "policy_outcome": result.metadata.get("policy_outcome"),
+                            "tool_call_id": tool_call.id,
+                            "tool_name": tool_call.function.name,
+                            "arguments": tool_call.function.arguments,
                         },
                     )
 
-                # Add tool result message
-                tool_msg = Message(
-                    role="tool",
-                    content=result.content if result.success else f"Error: {result.error}",
-                    tool_call_id=tool_call_id,
-                    name=function_name,
-                )
-                self.messages.append(tool_msg)
-                for checkpoint_event in await self._checkpoint_events(step, "tool_result"):
-                    yield checkpoint_event
+                tool_results = await self.concurrent_executor.execute_concurrent(response.tool_calls, step_index)
 
-                # Check for cancellation after each tool execution
+                for tool_result in tool_results:
+                    for runtime_event in tool_result.runtime_events:
+                        yield runtime_event
+
+                    result = tool_result.result
+                    if result.success:
+                        yield self._runtime_event(
+                            RuntimeEventKind.TOOL_CALL_COMPLETED,
+                            step_index=step_index,
+                            payload={
+                                "tool_call_id": tool_result.tool_call_id,
+                                "tool_name": tool_result.function_name,
+                                "success": True,
+                                "content": result.content,
+                                "metadata": result.metadata,
+                                "policy_outcome": result.metadata.get("policy_outcome"),
+                            },
+                        )
+                    else:
+                        event_kind = (
+                            RuntimeEventKind.TOOL_CALL_BLOCKED
+                            if result.metadata.get("policy_outcome") == "blocked"
+                            else RuntimeEventKind.TOOL_CALL_FAILED
+                        )
+                        yield self._runtime_event(
+                            event_kind,
+                            step_index=step_index,
+                            payload={
+                                "tool_call_id": tool_result.tool_call_id,
+                                "tool_name": tool_result.function_name,
+                                "success": False,
+                                "error": result.error,
+                                "metadata": result.metadata,
+                                "policy_outcome": result.metadata.get("policy_outcome"),
+                            },
+                        )
+
+                    tool_msg = Message(
+                        role="tool",
+                        content=result.content if result.success else f"Error: {result.error}",
+                        tool_call_id=tool_result.tool_call_id,
+                        name=tool_result.function_name,
+                    )
+                    self.messages.append(tool_msg)
+                    for checkpoint_event in await self._checkpoint_events(step, "tool_result"):
+                        yield checkpoint_event
+
                 if self._check_cancelled():
                     self._cleanup_incomplete_messages()
                     for checkpoint_event in await self._checkpoint_events(step, "cancelled"):
@@ -591,6 +680,86 @@ class Agent:
                         payload={"final_output": cancel_msg},
                     )
                     return
+            else:
+                for tool_call in response.tool_calls:
+                    tool_call_id = tool_call.id
+                    function_name = tool_call.function.name
+                    arguments = tool_call.function.arguments
+
+                    yield self._runtime_event(
+                        RuntimeEventKind.TOOL_CALL_STARTED,
+                        step_index=step_index,
+                        payload={
+                            "tool_call_id": tool_call_id,
+                            "tool_name": function_name,
+                            "arguments": arguments,
+                        },
+                    )
+
+                    result = await self.tool_runtime.execute(function_name, arguments)
+                    for runtime_event in self.runtime_context.drain_runtime_events():
+                        yield runtime_event
+
+                    if result.success:
+                        yield self._runtime_event(
+                            RuntimeEventKind.TOOL_CALL_COMPLETED,
+                            step_index=step_index,
+                            payload={
+                                "tool_call_id": tool_call_id,
+                                "tool_name": function_name,
+                                "success": True,
+                                "content": result.content,
+                                "metadata": result.metadata,
+                                "policy_outcome": result.metadata.get("policy_outcome"),
+                            },
+                        )
+                    else:
+                        event_kind = (
+                            RuntimeEventKind.TOOL_CALL_BLOCKED
+                            if result.metadata.get("policy_outcome") == "blocked"
+                            else RuntimeEventKind.TOOL_CALL_FAILED
+                        )
+                        yield self._runtime_event(
+                            event_kind,
+                            step_index=step_index,
+                            payload={
+                                "tool_call_id": tool_call_id,
+                                "tool_name": function_name,
+                                "success": False,
+                                "error": result.error,
+                                "metadata": result.metadata,
+                                "policy_outcome": result.metadata.get("policy_outcome"),
+                            },
+                        )
+
+                    # Add tool result message
+                    tool_msg = Message(
+                        role="tool",
+                        content=result.content if result.success else f"Error: {result.error}",
+                        tool_call_id=tool_call_id,
+                        name=function_name,
+                    )
+                    self.messages.append(tool_msg)
+                    for checkpoint_event in await self._checkpoint_events(step, "tool_result"):
+                        yield checkpoint_event
+
+                    # Check for cancellation after each tool execution
+                    if self._check_cancelled():
+                        self._cleanup_incomplete_messages()
+                        for checkpoint_event in await self._checkpoint_events(step, "cancelled"):
+                            yield checkpoint_event
+                        cancel_msg = "Task cancelled by user."
+                        yield self._runtime_event(
+                            RuntimeEventKind.STEP_COMPLETED,
+                            step_index=step_index,
+                            payload={"step_id": step_id, "stop_reason": "cancelled"},
+                        )
+                        yield self._runtime_event(
+                            RuntimeEventKind.RUN_CANCELLED,
+                            step_index=step_index,
+                            payload={"final_output": cancel_msg},
+                        )
+                        return
 
             yield self._runtime_event(
                 RuntimeEventKind.STEP_COMPLETED,

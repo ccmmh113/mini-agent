@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..redaction import redact_data
+from ..observability import redact_data
 
 
 @dataclass

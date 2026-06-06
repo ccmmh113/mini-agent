@@ -4,11 +4,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from mini_agent.config import AgentConfig, Config, LLMConfig, SubagentConfig, ToolsConfig
+from mini_agent.settings import AgentConfig, Config, LLMConfig, SubagentConfig, ToolsConfig
 from mini_agent.llm import LLMClient
 from mini_agent.schema import LLMResponse
-from mini_agent.subagent import SubagentResult, SubagentRunner
-from mini_agent.tool_registry import ToolRegistry
+from mini_agent.agents import SubagentResult, SubagentRunner
+from mini_agent.tools import ToolRegistry
 from mini_agent.tools.base import Tool, ToolResult
 from mini_agent.tools.subagent_tool import SubagentTool
 
@@ -86,7 +86,7 @@ async def test_subagent_runner_uses_isolated_messages_and_filtered_tools(tmp_pat
     call_kwargs = llm_client.generate.await_args.kwargs
     sent_messages = call_kwargs["messages"]
     sent_tools = call_kwargs["tools"]
-    assert [tool.name for tool in sent_tools] == ["dummy"]
+    assert [tool.name for tool in sent_tools] == ["get_tool_schema"]
     assert [message.role for message in sent_messages] == ["system", "user"]
     assert "inspect area" in sent_messages[-1].content
     assert "find the useful files" in sent_messages[-1].content

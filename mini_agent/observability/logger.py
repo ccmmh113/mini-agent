@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .redaction import redact_data
-from .schema import Message, TokenUsage, ToolCall
+from ..schema import Message, TokenUsage, ToolCall
 
 
 class AgentLogger:

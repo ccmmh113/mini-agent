@@ -3,9 +3,9 @@
 from datetime import datetime
 from pathlib import Path
 
-from mini_agent.context_budget import PromptLayerBudgets
+from mini_agent.context import PromptLayerBudgets
 from mini_agent.memory.markdown_store import MarkdownMemoryStore
-from mini_agent.prompt_builder import SYSTEM_PROMPT_DYNAMIC_BOUNDARY, SystemPromptBuilder
+from mini_agent.prompts import SYSTEM_PROMPT_DYNAMIC_BOUNDARY, SystemPromptBuilder
 
 
 class FakeSkillLoader:
@@ -44,6 +44,7 @@ def test_system_prompt_builder_renders_layers(tmp_path: Path):
     assert "Use focused tests before broad tests." in prompt
     assert "## Current Task Context" not in prompt
     assert "## Dynamic Context" in prompt
+    assert "Before reading or editing files, use `glob` to find relevant paths and `grep` to search file contents" in prompt
     assert f"Current workspace: `{tmp_path.resolve()}`" in prompt
     assert "2026-05-16T10:30:00" in prompt
     assert SYSTEM_PROMPT_DYNAMIC_BOUNDARY in prompt

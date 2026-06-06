@@ -9,15 +9,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol
 
-from .checkpoint import CheckpointStore
-from .logger import AgentLogger
-from .observability import NullTraceRecorder, TraceRecorder
-from .redaction import redact_data, redact_tool_result
+from ..observability.logger import AgentLogger
+from ..persistence import CheckpointStore
+from ..observability import NullTraceRecorder, TraceRecorder
+from ..observability import redact_data, redact_tool_result
 from .runtime_events import RuntimeEvent, RuntimeEventKind, new_runtime_event
-from .tools.base import Tool, ToolResult
-from .tools.file_tools import resolve_workspace_path
-from .tools.security import CommandSecurityDecision, check_command_security, requires_bash_confirmation, write_bash_audit_event
-from .tools.task_memory_tool import TaskMemoryHook
+from ..tools.base import Tool, ToolResult
+from ..tools.file_tools import resolve_workspace_path
+from ..tools.security import CommandSecurityDecision, check_command_security, requires_bash_confirmation, write_bash_audit_event
+from ..tools.task_memory_tool import TaskMemoryHook
 
 ToolConfirmationCallback = Callable[[str, dict[str, Any], CommandSecurityDecision], Awaitable[bool]]
 
@@ -52,10 +52,15 @@ class RunContext:
     tool_confirmation_callback: ToolConfirmationCallback | None = None
     cancel_event: asyncio.Event | None = None
     read_snapshots: dict[str, FileFingerprint] = field(default_factory=dict)
+    tool_result_cache: dict[str, ToolResult] = field(default_factory=dict)
     run_id: str | None = None
     step_index: int | None = None
     trace_recorder: TraceRecorder = field(default_factory=NullTraceRecorder)
     pending_runtime_events: list[RuntimeEvent] = field(default_factory=list)
+    tool_disclosure_required: bool = False
+    disclosed_tool_names: set[str] = field(default_factory=set)
+    disclosure_order: list[str] = field(default_factory=list)
+    schema_tool_name: str = "get_tool_schema"
 
     def __post_init__(self) -> None:
         self.workspace_dir = Path(self.workspace_dir)
@@ -219,6 +224,56 @@ def _attach_workspace_diff(result: ToolResult, diff: dict[str, list[str]]) -> To
         updates["error"] = f"{error}\n\n{diff_summary}"
 
     return result.model_copy(update=updates)
+
+
+def _json_type_matches(value: Any, expected_type: str) -> bool:
+    if expected_type == "string":
+        return isinstance(value, str)
+    if expected_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected_type == "number":
+        return (isinstance(value, int) or isinstance(value, float)) and not isinstance(value, bool)
+    if expected_type == "boolean":
+        return isinstance(value, bool)
+    if expected_type == "array":
+        return isinstance(value, list)
+    if expected_type == "object":
+        return isinstance(value, dict)
+    return True
+
+
+def _validate_tool_arguments(tool: Tool, arguments: dict[str, Any]) -> ToolResult | None:
+    schema = tool.parameters or {}
+    required = schema.get("required") if isinstance(schema, dict) else None
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    errors: list[str] = []
+
+    if isinstance(required, list):
+        for name in required:
+            if isinstance(name, str) and name not in arguments:
+                errors.append(f"missing required argument: {name}")
+
+    if isinstance(properties, dict):
+        for name, value in arguments.items():
+            property_schema = properties.get(name)
+            if not isinstance(property_schema, dict):
+                continue
+            expected_type = property_schema.get("type")
+            if isinstance(expected_type, list):
+                if not any(isinstance(item, str) and _json_type_matches(value, item) for item in expected_type):
+                    errors.append(f"{name} expected {'/'.join(str(item) for item in expected_type)}")
+            elif isinstance(expected_type, str) and not _json_type_matches(value, expected_type):
+                errors.append(f"{name} expected {expected_type}")
+
+    if not errors:
+        return None
+
+    return ToolResult(
+        success=False,
+        content="",
+        error=f"Tool argument validation failed: {'; '.join(errors)}",
+        metadata={"policy_outcome": "validation_failed"},
+    )
 
 
 class FreshReadPolicy:
@@ -438,7 +493,7 @@ class ToolRuntime:
         self.policies = policies if policies is not None else [FreshReadPolicy(), BashToolPolicy()]
         self.observers = observers if observers is not None else [RuntimeToolObserver()]
 
-    async def execute(self, tool_name: str, arguments: dict[str, Any]) -> ToolResult:
+    async def execute(self, tool_name: str, arguments: dict[str, Any], call_id: str | None = None) -> ToolResult:
         """Execute a tool call through the harness boundary."""
 
         tool = self.tools.get(tool_name)
@@ -448,12 +503,45 @@ class ToolRuntime:
             self._notify_observers(request, result)
             return result
 
+        if (
+            self.context.tool_disclosure_required
+            and tool_name != self.context.schema_tool_name
+            and tool_name not in self.context.disclosed_tool_names
+        ):
+            result = ToolResult(
+                success=False,
+                content="",
+                error=f"Tool '{tool_name}' is not disclosed yet. Call {self.context.schema_tool_name} first.",
+            )
+            self._notify_observers(request, result)
+            return result
+
+        cache_key = f"{tool_name}:{call_id}" if call_id else None
+        if cache_key and cache_key in self.context.tool_result_cache:
+            cached = self.context.tool_result_cache[cache_key]
+            return cached.model_copy(
+                update={
+                    "metadata": {
+                        **cached.metadata,
+                        "idempotency_key": call_id,
+                        "idempotency_replayed": True,
+                    }
+                }
+            )
+
         before_snapshot: dict[str, WorkspaceFileState] | None = None
         try:
-            result = await self._run_policies(request)
+            validation_error = _validate_tool_arguments(tool, arguments)
+            if validation_error is not None:
+                result = validation_error
+            else:
+                result = await self._run_policies(request)
             if result is None:
                 before_snapshot = _workspace_snapshot(self.context.workspace_dir)
-                result = await tool.execute(**arguments)
+                execute_arguments = dict(arguments)
+                if tool_name == "bash":
+                    execute_arguments["_runtime_policy_approved"] = True
+                result = await tool.execute(**execute_arguments)
                 after_snapshot = _workspace_snapshot(self.context.workspace_dir)
                 result = _attach_workspace_diff(result, _workspace_diff(before_snapshot, after_snapshot))
         except Exception as exc:
@@ -469,6 +557,17 @@ class ToolRuntime:
                 result = _attach_workspace_diff(result, _workspace_diff(before_snapshot, after_snapshot))
 
         result = redact_tool_result(result)
+        if cache_key:
+            result = result.model_copy(
+                update={
+                    "metadata": {
+                        **result.metadata,
+                        "idempotency_key": call_id,
+                        "idempotency_replayed": False,
+                    }
+                }
+            )
+            self.context.tool_result_cache[cache_key] = result
         self._notify_observers(request, result)
         return result
 

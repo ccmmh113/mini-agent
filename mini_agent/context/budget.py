@@ -7,7 +7,7 @@ from typing import Any
 
 import tiktoken
 
-from .schema import Message
+from ..schema import Message
 
 
 @dataclass(frozen=True)

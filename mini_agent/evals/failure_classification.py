@@ -53,6 +53,8 @@ def classify_failure(
         return "tool_policy_blocked"
     if "tool execution failed" in text or "unknown tool" in text or "file not found" in text:
         return "tool_execution_error"
+    if "argument validation" in text or "validation_failed" in text:
+        return "tool_call_schema_error"
     if "json" in text and ("schema" in text or "invalid" in text):
         return "tool_call_schema_error"
     if "context" in text and ("missing" in text or "lost" in text or "compacted" in text):

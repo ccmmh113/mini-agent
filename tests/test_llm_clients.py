@@ -5,21 +5,29 @@ without going through the wrapper layer.
 """
 
 import asyncio
-from pathlib import Path
 
 import pytest
 import yaml
 
 from mini_agent.llm import AnthropicClient, OpenAIClient
-from mini_agent.retry import RetryConfig
 from mini_agent.schema import Message
+from mini_agent.settings import Config
+from mini_agent.utils.retry import RetryConfig
 
 
 def load_config():
     """Load config from config.yaml."""
-    config_path = Path("mini_agent/config/config.yaml")
+    config_path = Config.get_default_config_path()
     if not config_path.exists():
-        pytest.skip("config.yaml not found")
+        pytest.skip(f"runtime config not found: {config_path}")
+
+    try:
+        Config.from_yaml(config_path)
+    except ValueError as exc:
+        if "api_key" in str(exc):
+            pytest.skip(f"usable api_key not configured in {config_path}")
+        raise
+
     with open(config_path, encoding="utf-8") as f:
         return yaml.safe_load(f)
 
