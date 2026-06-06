@@ -1,21 +1,29 @@
 """Test cases for LLM wrapper client."""
 
 import asyncio
-from pathlib import Path
 
 import pytest
 import yaml
 
 from mini_agent.llm import LLMClient
 from mini_agent.schema import LLMProvider, Message
+from mini_agent.settings import Config
 
 
 def load_config_or_skip():
     """Load local LLM config, or skip tests that require real credentials."""
 
-    config_path = Path("mini_agent/config/config.yaml")
+    config_path = Config.get_default_config_path()
     if not config_path.exists():
-        pytest.skip("config.yaml not found")
+        pytest.skip(f"runtime config not found: {config_path}")
+
+    try:
+        Config.from_yaml(config_path)
+    except ValueError as exc:
+        if "api_key" in str(exc):
+            pytest.skip(f"usable api_key not configured in {config_path}")
+        raise
+
     with open(config_path, encoding="utf-8") as f:
         return yaml.safe_load(f)
 

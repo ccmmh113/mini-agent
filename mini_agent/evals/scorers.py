@@ -20,6 +20,8 @@ def score_task_result(task: EvalTask, execution: EvalExecution) -> EvalScore:
             passed, reasons = _score_output_contains(task, execution)
         elif scorer == "file_contains":
             passed, reasons = _score_file_contains(task, execution)
+        elif scorer == "file_ordered_contains":
+            passed, reasons = _score_file_ordered_contains(task, execution)
         elif scorer == "tool_evidence_contains":
             passed, reasons = _score_tool_evidence(task, execution)
         elif scorer == "metadata_contains":
@@ -69,6 +71,40 @@ def _score_file_contains(task: EvalTask, execution: EvalExecution) -> tuple[bool
         for expected_fragment in expected_fragments:
             if expected_fragment not in execution.workspace_files[path]:
                 reasons.append(f"file {path} missing fragment: {expected_fragment}")
+    return _pass_or_fail(reasons)
+
+
+def _score_file_ordered_contains(task: EvalTask, execution: EvalExecution) -> tuple[bool, list[str]]:
+    expected = task.metadata.get("expected_files_ordered_contains")
+    if expected is None:
+        return True, []
+    if not isinstance(expected, dict):
+        return False, ["metadata expected_files_ordered_contains must be a mapping"]
+
+    reasons: list[str] = []
+    for path, fragments in expected.items():
+        if not isinstance(path, str):
+            reasons.append("metadata expected_files_ordered_contains paths must be strings")
+            continue
+        if isinstance(fragments, str):
+            ordered_fragments = [fragments]
+        elif isinstance(fragments, list) and all(isinstance(item, str) for item in fragments):
+            ordered_fragments = list(fragments)
+        else:
+            reasons.append("metadata expected_files_ordered_contains values must be strings or string lists")
+            continue
+        if path not in execution.workspace_files:
+            reasons.append(f"expected file missing: {path}")
+            continue
+
+        content = execution.workspace_files[path]
+        cursor = 0
+        for fragment in ordered_fragments:
+            index = content.find(fragment, cursor)
+            if index < 0:
+                reasons.append(f"file {path} missing ordered fragment: {fragment}")
+                break
+            cursor = index + len(fragment)
     return _pass_or_fail(reasons)
 
 

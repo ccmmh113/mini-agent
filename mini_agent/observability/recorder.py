@@ -67,3 +67,27 @@ class StoreTraceRecorder:
             save(record)
         except Exception:
             logger.warning("Failed to save trace record in %s", method_name)
+
+
+class MetadataTraceRecorder:
+    """Attach stable metadata to run records before forwarding them."""
+
+    def __init__(self, recorder: TraceRecorder, metadata: dict) -> None:
+        self._recorder = recorder
+        self._metadata = dict(metadata)
+
+    def record_run(self, run: RunRecord) -> None:
+        merged = {**self._metadata, **run.metadata}
+        self._recorder.record_run(run.model_copy(update={"metadata": merged}))
+
+    def record_step(self, step: StepRecord) -> None:
+        self._recorder.record_step(step)
+
+    def record_llm_call(self, call: LLMCallRecord) -> None:
+        self._recorder.record_llm_call(call)
+
+    def record_tool_call(self, call: ToolCallRecord) -> None:
+        self._recorder.record_tool_call(call)
+
+    def record_event(self, event: TraceEvent) -> None:
+        self._recorder.record_event(event)

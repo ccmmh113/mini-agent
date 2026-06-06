@@ -26,6 +26,7 @@ def test_sqlite_trace_store_persists_trace_records(tmp_path):
             workspace_dir="workspace",
             model="gpt-5",
             started_at="2026-05-22T00:00:00Z",
+            metadata={"source": "acp", "acp_session_id": "sess-1"},
         )
     )
     store.save_run(
@@ -90,7 +91,7 @@ def test_sqlite_trace_store_persists_trace_records(tmp_path):
 
     with sqlite3.connect(db_path) as connection:
         run = connection.execute(
-            "SELECT status, total_steps FROM agent_runs WHERE run_id = ?",
+            "SELECT status, total_steps, metadata_json FROM agent_runs WHERE run_id = ?",
             ("run-1",),
         ).fetchone()
         step = connection.execute(
@@ -114,7 +115,8 @@ def test_sqlite_trace_store_persists_trace_records(tmp_path):
             ("event-1",),
         ).fetchone()
 
-    assert run == ("completed", 1)
+    assert run[0:2] == ("completed", 1)
+    assert json.loads(run[2]) == {"acp_session_id": "sess-1", "source": "acp"}
     assert step == (0, "tool_calls")
     assert llm_call[0] == "tool_calls"
     assert json.loads(llm_call[1]) == ["write_file", "read_file"]

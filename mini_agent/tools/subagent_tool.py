@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from .base import Tool, ToolResult
-from ..subagent import SubagentRunner
+from ..agents import SubagentRunner
 
 
 class SubagentTool(Tool):

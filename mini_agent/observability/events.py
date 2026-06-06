@@ -48,6 +48,7 @@ class RunRecord(BaseModel):
     cache_write_tokens: NonNegativeInt = 0
     total_cost: NonNegativeFloat = 0.0
     currency: str = "USD"
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class StepRecord(BaseModel):

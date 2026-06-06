@@ -1,6 +1,6 @@
 """Tests for logger usage persistence."""
 
-from mini_agent.logger import AgentLogger
+from mini_agent.observability.logger import AgentLogger
 from mini_agent.schema import TokenUsage
 
 

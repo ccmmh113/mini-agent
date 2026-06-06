@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
+from .failure_classification import classify_eval_result
 from .spec import EvalResult, EvalRunReport
 
 
@@ -46,6 +47,7 @@ def compute_eval_metrics(report: EvalRunReport) -> dict[str, Any]:
         "max_steps": {"count": max_steps_count, "rate": _rate(max_steps_count, case_count)},
         "status_failures": {"count": status_failure_count, "rate": _rate(status_failure_count, case_count)},
         "tool_evidence_failures": {"count": tool_failure_count, "rate": _rate(tool_failure_count, case_count)},
+        "failure_categories": _failure_categories(results),
         "trace_linkage": _trace_linkage_metrics(results),
         "context_governance": _context_governance_metrics(results),
         "observability": _observability_metrics(results),
@@ -263,5 +265,18 @@ def _candidate_metrics(results: list[EvalResult]) -> dict[str, dict[str, Any]]:
             "tokens": sum(result.total_tokens for result in candidate_results),
             "cost": sum(result.total_cost for result in candidate_results),
             "max_steps": sum(1 for result in candidate_results if result.status == "max_steps"),
+            "failure_categories": _failure_categories(candidate_results),
         }
     return metrics
+
+
+def _failure_categories(results: list[EvalResult]) -> dict[str, dict[str, Any]]:
+    failed_results = [result for result in results if not result.passed]
+    counts: dict[str, int] = {}
+    for result in failed_results:
+        category = classify_eval_result(result) or "unknown_failure"
+        counts[category] = counts.get(category, 0) + 1
+    return {
+        category: {"count": count, "rate": _rate(count, len(results))}
+        for category, count in sorted(counts.items())
+    }

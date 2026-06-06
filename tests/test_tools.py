@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from mini_agent.tools import BashTool, EditTool, ReadTool, WriteTool
+from mini_agent.tools import BashTool, EditTool, GlobTool, GrepTool, ReadTool, WriteTool
 
 
 @pytest.mark.asyncio
@@ -101,6 +101,66 @@ async def test_file_tools_reject_paths_outside_workspace():
             assert not edit_result.success
             assert "outside workspace" in (read_result.error or "")
             assert outside_path.read_text(encoding="utf-8") == "outside"
+
+
+@pytest.mark.asyncio
+async def test_glob_tool_finds_matching_files_inside_workspace():
+    """GlobTool should return workspace-relative file paths for matching files."""
+    with tempfile.TemporaryDirectory() as workspace:
+        root = Path(workspace)
+        (root / "src").mkdir()
+        (root / "src" / "agent.py").write_text("print('agent')", encoding="utf-8")
+        (root / "src" / "tool.txt").write_text("text", encoding="utf-8")
+        (root / "README.md").write_text("# title", encoding="utf-8")
+
+        result = await GlobTool(workspace_dir=workspace).execute(pattern="**/*.py")
+
+        assert result.success, result.error
+        assert "src/agent.py" in result.content
+        assert "tool.txt" not in result.content
+        assert result.metadata["match_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_glob_tool_rejects_search_root_outside_workspace():
+    """GlobTool should not search outside the configured workspace."""
+    with tempfile.TemporaryDirectory() as workspace:
+        with tempfile.TemporaryDirectory() as outside:
+            result = await GlobTool(workspace_dir=workspace).execute(pattern="*.py", path=outside)
+
+            assert not result.success
+            assert "outside workspace" in (result.error or "")
+
+
+@pytest.mark.asyncio
+async def test_grep_tool_finds_regex_matches_with_line_numbers():
+    """GrepTool should search file contents and include path plus line number."""
+    with tempfile.TemporaryDirectory() as workspace:
+        root = Path(workspace)
+        (root / "src").mkdir()
+        (root / "src" / "agent.py").write_text(
+            "class Agent:\n    pass\nclass AgentRunner:\n    pass\n",
+            encoding="utf-8",
+        )
+        (root / "src" / "notes.txt").write_text("Agent notes\n", encoding="utf-8")
+
+        result = await GrepTool(workspace_dir=workspace).execute(pattern=r"class Agent", include="**/*.py")
+
+        assert result.success, result.error
+        assert "src/agent.py:1:class Agent:" in result.content
+        assert "src/agent.py:3:class AgentRunner:" in result.content
+        assert "notes.txt" not in result.content
+        assert result.metadata["match_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_grep_tool_reports_invalid_regex():
+    """GrepTool should return a tool error for invalid regular expressions."""
+    with tempfile.TemporaryDirectory() as workspace:
+        result = await GrepTool(workspace_dir=workspace).execute(pattern="[")
+
+        assert not result.success
+        assert "Invalid regex" in (result.error or "")
 
 
 @pytest.mark.asyncio

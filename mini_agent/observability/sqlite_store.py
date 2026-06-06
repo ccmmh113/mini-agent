@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     cached_tokens INTEGER NOT NULL,
     cache_write_tokens INTEGER NOT NULL,
     total_cost REAL NOT NULL,
-    currency TEXT NOT NULL
+    currency TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS agent_steps (
@@ -103,6 +104,7 @@ class SQLiteTraceStore:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
             connection.executescript(_SCHEMA)
+            self._migrate(connection)
 
     def save_run(self, run: RunRecord) -> None:
         with self._connect() as connection:
@@ -112,8 +114,8 @@ class SQLiteTraceStore:
                     run_id, workspace_dir, model, started_at, ended_at, duration_ms,
                     status, terminal_reason, total_steps, prompt_tokens,
                     completion_tokens, total_tokens, cached_tokens, cache_write_tokens,
-                    total_cost, currency
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    total_cost, currency, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO UPDATE SET
                     workspace_dir = excluded.workspace_dir,
                     model = excluded.model,
@@ -129,7 +131,11 @@ class SQLiteTraceStore:
                     cached_tokens = excluded.cached_tokens,
                     cache_write_tokens = excluded.cache_write_tokens,
                     total_cost = excluded.total_cost,
-                    currency = excluded.currency
+                    currency = excluded.currency,
+                    metadata_json = CASE
+                        WHEN excluded.metadata_json = '{}' THEN agent_runs.metadata_json
+                        ELSE excluded.metadata_json
+                    END
                 """,
                 (
                     run.run_id,
@@ -148,6 +154,7 @@ class SQLiteTraceStore:
                     run.cache_write_tokens,
                     run.total_cost,
                     run.currency,
+                    _json(run.model_dump(mode="json")["metadata"]),
                 ),
             )
 
@@ -286,3 +293,12 @@ class SQLiteTraceStore:
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self._db_path)
+
+    @staticmethod
+    def _migrate(connection: sqlite3.Connection) -> None:
+        columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(agent_runs)").fetchall()
+        }
+        if "metadata_json" not in columns:
+            connection.execute("ALTER TABLE agent_runs ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'")

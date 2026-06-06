@@ -3,9 +3,9 @@
 from pathlib import Path
 from types import SimpleNamespace
 
-from mini_agent.config import Config
+from mini_agent.settings import Config
 from mini_agent.llm.openai_client import OpenAIClient
-from mini_agent.retry import RetryConfig
+from mini_agent.utils.retry import RetryConfig
 from mini_agent.schema import FunctionCall, Message, ToolCall
 
 

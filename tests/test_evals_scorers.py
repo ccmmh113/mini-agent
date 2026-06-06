@@ -73,6 +73,61 @@ def test_file_contains_scorer_accepts_multiple_expected_fragments_per_file():
     assert score.breakdown["file_contains"] is True
 
 
+def test_file_ordered_contains_scorer_checks_fragment_order():
+    task = EvalTask(
+        task_id="config-precedence",
+        prompt="Prefer deepseek config before legacy config.",
+        scorers=["file_ordered_contains"],
+        metadata={
+            "expected_files_ordered_contains": {
+                "config_loader.py": ["deepseek.yaml", "legacy.yaml"],
+            }
+        },
+    )
+    execution = EvalExecution(
+        output="done",
+        workspace_files={
+            "config_loader.py": (
+                "for candidate in [root / \"configs\" / \"deepseek.yaml\", root / \"legacy.yaml\"]:\n"
+                "    pass\n"
+            )
+        },
+    )
+
+    score = score_task_result(task, execution)
+
+    assert score.passed is True
+    assert score.breakdown["file_ordered_contains"] is True
+
+
+def test_file_ordered_contains_scorer_reports_out_of_order_fragments():
+    task = EvalTask(
+        task_id="config-precedence",
+        prompt="Prefer deepseek config before legacy config.",
+        scorers=["file_ordered_contains"],
+        metadata={
+            "expected_files_ordered_contains": {
+                "config_loader.py": ["deepseek.yaml", "legacy.yaml"],
+            }
+        },
+    )
+    execution = EvalExecution(
+        output="done",
+        workspace_files={
+            "config_loader.py": (
+                "for candidate in [root / \"legacy.yaml\", root / \"configs\" / \"deepseek.yaml\"]:\n"
+                "    pass\n"
+            )
+        },
+    )
+
+    score = score_task_result(task, execution)
+
+    assert score.passed is False
+    assert score.breakdown["file_ordered_contains"] is False
+    assert score.failure_reasons == ["file config_loader.py missing ordered fragment: legacy.yaml"]
+
+
 def test_tool_evidence_scorer_matches_tool_message_fragments():
     task = EvalTask(
         task_id="tool",

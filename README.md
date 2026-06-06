@@ -22,6 +22,9 @@ Mini Agent 是一个面向本地项目工作的 CLI Agent harness。它负责把
 - Memory A/B 对照：支持 `memory-on` 与 `memory-off` 对照评测
 - 可选 Subagent：通过 `task` 工具把局部任务委派给隔离子 Agent
 - 可选 Skills 与 MCP 工具加载
+- **🆕 智能并发执行**：自动识别独立工具调用并并发执行，性能提升 2-5x
+- **🆕 增强安全防护**：命令白名单、参数注入检测、敏感信息脱敏
+- **🆕 智能错误处理**：结构化异常层次、自动重试机制、重试统计
 
 ## 快速开始
 
@@ -136,6 +139,16 @@ mini-agent --task "修复测试失败"
 - `/log`：查看日志目录
 - `/log <file>`：查看指定日志
 - `/exit`：退出
+
+## CLI UI 开发
+
+终端输出使用 `mini_agent.ui` 模块统一渲染，不再在 `cli.py` 或 `console.py` 中直接定义 ANSI 颜色或手工绘制面板。
+
+- 基础组件：`Panel`、`Table`、`status_badge`、`command_badge`
+- 主题入口：`get_theme()`，当前只提供默认主题和终端图标降级
+- 专用渲染器：`AgentRenderer`、`StatsRenderer`、`LogRenderer`、`MemoryRenderer`
+
+新增 CLI 输出时优先放到对应 renderer 中；临时状态面板可用 `Panel(...).add_lines(...).print()`。不要新增 `Colors` 类、硬编码 `\033[...]`，或在 `cli.py` 中恢复 `print_panel()` 这类旧 helper。
 
 ## 评测与可观测性
 
@@ -402,3 +415,14 @@ uv run python -m py_compile mini_agent/agent.py mini_agent/cli.py mini_agent/con
 - `mini_agent/evals/`：eval spec、runner、scorers、metrics、reporting 和 SQLite store
 - `eval_suites/`：上下文治理、安全策略、任务记忆、checkpoint、trace 和综合评测 YAML
 - `benchmarks/agent_benchmark.py`：deterministic benchmark 与真实多模型 eval runner
+- **🆕 `mini_agent/exceptions.py`**：结构化异常层次
+- **🆕 `mini_agent/retry_enhanced.py`**：智能重试机制
+- **🆕 `mini_agent/tools/security_enhanced.py`**：增强的命令安全检查
+- **🆕 `mini_agent/redaction_enhanced.py`**：增强的敏感信息脱敏
+
+## 新增功能文档
+
+- 📖 [安全增强功能](docs/SECURITY_ENHANCEMENTS.md) - 命令白名单、注入检测、敏感信息脱敏
+- 📖 [错误处理与重试](docs/ERROR_HANDLING.md) - 异常层次、智能重试、统计追踪
+- 📖 [优化总结](docs/OPTIMIZATION_SUMMARY.md) - 完整的优化分析和实施计划
+- 📖 [快速启动指南](docs/QUICK_START_ENHANCED.md) - 新功能使用指南和最佳实践

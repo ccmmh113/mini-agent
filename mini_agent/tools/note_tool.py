@@ -9,7 +9,7 @@ from ..memory.markdown_store import (
     format_markdown_memories,
     format_markdown_memory_index,
 )
-from ..redaction import redact_text
+from ..observability import redact_text
 from .base import Tool, ToolResult
 
 

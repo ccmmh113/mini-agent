@@ -73,3 +73,4 @@ async def test_run_eval_suite_records_candidate_failures_as_failed_results():
     assert result.agent_run_id is None
     assert result.failure_reason == "RuntimeError: provider unavailable"
     assert result.score.failure_reasons == ["RuntimeError: provider unavailable"]
+    assert result.metadata["failure_category"] == "environment_error"
